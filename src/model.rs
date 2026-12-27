@@ -850,6 +850,39 @@ pub fn jid_user_tag(jid: &str) -> String {
     base.split(':').next().unwrap_or(base).to_owned()
 }
 
+/// Returns `true` when `s` is empty or only a raw/masked phone placeholder such as
+/// `+628123456789`, `62812-345`, or WhatsApp's redacted format `+62∙∙∙∙∙∙∙∙24` (`U+2219`).
+/// Prevents placeholder strings from ever overwriting a real saved contact or push name.
+pub fn is_placeholder_phone_name(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut has_digit = false;
+    for c in trimmed.chars() {
+        if c.is_ascii_digit() {
+            has_digit = true;
+        } else if !matches!(
+            c,
+            '+' | '-'
+                | ' '
+                | '\u{00A0}'
+                | '('
+                | ')'
+                | '.'
+                | '*'
+                | '\u{2219}'
+                | '\u{00B7}'
+                | '\u{2022}'
+                | '\u{2027}'
+                | '\u{2026}'
+        ) {
+            return false;
+        }
+    }
+    has_digit
+}
+
 /// Returns a display-safe short label for a raw WhatsApp JID (`628123...@s.whatsapp.net` -> `+628123...`).
 pub fn short_jid(jid: &str) -> String {
     let base = jid.split('@').next().unwrap_or(jid);
@@ -925,5 +958,13 @@ mod tests {
         assert_eq!(name_initials("Budi Santoso"), "BS");
         assert_eq!(name_initials("[G] Tim Produk"), "GT");
         assert_eq!(format_duration_ms(83_400), "1:23");
+        assert!(is_placeholder_phone_name("+62\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}24"));
+        assert!(is_placeholder_phone_name("+62········51"));
+        assert!(is_placeholder_phone_name("+62 812-3456-7890"));
+        assert!(is_placeholder_phone_name("628123456789"));
+        assert!(is_placeholder_phone_name(""));
+        assert!(!is_placeholder_phone_name("Rina Kusuma"));
+        assert!(!is_placeholder_phone_name("Budi Santoso"));
+        assert!(!is_placeholder_phone_name("Budi 24"));
     }
 }

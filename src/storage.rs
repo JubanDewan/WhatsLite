@@ -9,8 +9,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::model::{
     AppearanceConfig, ChatFilter, ChatMessage, ChatSummary, ContactCardData, FavSticker,
     GalleryItem, GalleryTab, GroupMember, LocationData, MediaMeta, MessageKind, MessageStatus,
-    PollData, PollOptionData, Quote, ThemeMode, WallpaperKind, format_bytes, jid_user_tag,
-    short_jid,
+    PollData, PollOptionData, Quote, ThemeMode, WallpaperKind, format_bytes,
+    is_placeholder_phone_name, jid_user_tag, short_jid,
 };
 use crate::richtext::{SpanKind, parse_whatsapp_text};
 
@@ -281,7 +281,72 @@ impl Archive {
                 [],
             )?;
         }
-        Ok(Self { conn })
+        let archive = Self { conn };
+        let _ = archive.cleanup_placeholder_names();
+        Ok(archive)
+    }
+
+    /// Cleans up any WhatsApp masked/placeholder phone labels (`+62∙∙∙∙∙∙∙∙24`) that may have
+    /// been saved into `contacts.saved_name` or `chats.name` by earlier history syncs,
+    /// restoring real saved/push names immediately on startup.
+    fn cleanup_placeholder_names(&self) -> Result<()> {
+        let mut bad_saved = Vec::new();
+        let mut bad_push = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT jid, saved_name, push_name FROM contacts")?;
+            for row in stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })? {
+                let (jid, saved, push) = row?;
+                if !saved.is_empty() && is_placeholder_phone_name(&saved) {
+                    bad_saved.push(jid.clone());
+                }
+                if !push.is_empty() && is_placeholder_phone_name(&push) {
+                    bad_push.push(jid);
+                }
+            }
+        }
+        for jid in bad_saved {
+            let _ = self.conn.execute(
+                "UPDATE contacts SET saved_name = '', name = push_name WHERE jid = ?1",
+                params![jid],
+            );
+        }
+        for jid in bad_push {
+            let _ = self.conn.execute(
+                "UPDATE contacts SET push_name = '', name = saved_name WHERE jid = ?1",
+                params![jid],
+            );
+        }
+        let mut bad_chats = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT jid, name FROM chats WHERE is_group = 0")?;
+            for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            {
+                let (jid, name) = row?;
+                if is_placeholder_phone_name(&name) {
+                    bad_chats.push(jid);
+                }
+            }
+        }
+        for jid in bad_chats {
+            let replacement = self
+                .contact_name(&jid)
+                .unwrap_or_else(|| short_jid(&jid));
+            let _ = self.conn.execute(
+                "UPDATE chats SET name = ?2 WHERE jid = ?1 AND is_group = 0",
+                params![jid, replacement],
+            );
+        }
+        Ok(())
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
@@ -312,7 +377,8 @@ impl Archive {
              ON CONFLICT(lid) DO UPDATE SET pn = excluded.pn",
             params![lid, pn],
         )?;
-        // Merge contact names if any were previously saved under the LID key.
+        // Merge contact names if any were previously saved under the LID key,
+        // without ever overwriting an existing real saved contact name on the canonical PN.
         if let Some((lid_saved, lid_push)) = self
             .conn
             .query_row(
@@ -322,12 +388,24 @@ impl Archive {
             )
             .optional()?
         {
-            if !lid_saved.is_empty() {
+            let pn_has_saved = self
+                .conn
+                .query_row(
+                    "SELECT saved_name FROM contacts WHERE jid = ?1",
+                    params![pn],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .is_some_and(|s| !is_placeholder_phone_name(&s));
+            if !pn_has_saved && !is_placeholder_phone_name(&lid_saved) {
                 let _ = self.upsert_saved_contact(pn, &lid_saved);
             }
-            if !lid_push.is_empty() {
+            if !is_placeholder_phone_name(&lid_push) {
                 let _ = self.upsert_push_name(pn, &lid_push);
             }
+            let _ = self
+                .conn
+                .execute("DELETE FROM contacts WHERE jid = ?1", params![lid]);
         }
         // Merge duplicate LID chat row into the canonical phone-number chat if present.
         if let Some(lid_chat) = self
@@ -378,7 +456,7 @@ impl Archive {
     /// Always takes priority over push names in both the chat list and group messages.
     pub fn upsert_saved_contact(&self, jid: &str, saved_name: &str) -> Result<()> {
         let saved_name = saved_name.trim();
-        if jid.is_empty() || saved_name.is_empty() {
+        if jid.is_empty() || is_placeholder_phone_name(saved_name) {
             return Ok(());
         }
         self.conn.execute(
@@ -419,7 +497,7 @@ impl Archive {
     /// Stores a user's self-set WhatsApp push name without ever overwriting a saved contact name.
     pub fn upsert_push_name(&self, jid: &str, push_name: &str) -> Result<()> {
         let push_name = push_name.trim();
-        if jid.is_empty() || push_name.is_empty() {
+        if jid.is_empty() || is_placeholder_phone_name(push_name) {
             return Ok(());
         }
         self.conn.execute(
@@ -433,7 +511,7 @@ impl Archive {
         self.conn.execute(
             "UPDATE chats SET name = ?2
              WHERE jid = ?1 AND is_group = 0
-               AND (name = '' OR name = ?1 OR name LIKE '+%')
+               AND (name = '' OR name = ?1 OR name LIKE '+%' OR instr(name, '∙') > 0 OR instr(name, '·') > 0 OR instr(name, '•') > 0)
                AND NOT EXISTS (SELECT 1 FROM contacts c WHERE c.jid = ?1 AND c.saved_name != '')",
             params![jid, push_name],
         )?;
@@ -466,13 +544,22 @@ impl Archive {
     }
 
     pub fn upsert_chat(&self, chat: &ChatSummary) -> Result<()> {
+        let safe_name = if !chat.is_group && is_placeholder_phone_name(&chat.name) {
+            self.contact_name(&chat.jid)
+                .unwrap_or_else(|| short_jid(&chat.jid))
+        } else {
+            chat.name.clone()
+        };
         self.conn.execute(
             "INSERT INTO chats(jid, name, is_group, last_ts, last_preview, unread, pinned, archived, muted, ephemeral_secs, unread_mentions)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(jid) DO UPDATE SET
                name = CASE
                    WHEN chats.is_group = 1 AND excluded.name != '' AND excluded.name NOT LIKE '+%' THEN excluded.name
-                   WHEN chats.is_group = 0 AND excluded.name != '' AND (chats.name = '' OR chats.name LIKE '+%') THEN excluded.name
+                   WHEN chats.is_group = 0 AND excluded.name != '' AND excluded.name NOT LIKE '+%'
+                        AND instr(excluded.name, '∙') = 0 AND instr(excluded.name, '·') = 0
+                        AND (chats.name = '' OR chats.name LIKE '+%' OR instr(chats.name, '∙') > 0 OR instr(chats.name, '·') > 0)
+                        THEN excluded.name
                    ELSE chats.name
                END,
                is_group = MAX(chats.is_group, excluded.is_group),
@@ -486,7 +573,7 @@ impl Archive {
                unread_mentions = MAX(chats.unread_mentions, excluded.unread_mentions)",
             params![
                 chat.jid,
-                chat.name,
+                safe_name,
                 i32::from(chat.is_group),
                 chat.last_ts,
                 chat.last_preview,
@@ -2219,11 +2306,20 @@ fn decode_extra_data(
 }
 
 fn row_to_chat(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSummary> {
+    let jid: String = row.get(0)?;
+    let raw_name: String = row.get(1)?;
+    let is_group = row.get::<_, i32>(2)? != 0;
+    let name = if !is_group && is_placeholder_phone_name(&raw_name) && jid.ends_with("@s.whatsapp.net")
+    {
+        short_jid(&jid)
+    } else {
+        raw_name
+    };
     let avatar: Option<String> = row.get(11)?;
     Ok(ChatSummary {
-        jid: row.get(0)?,
-        name: row.get(1)?,
-        is_group: row.get::<_, i32>(2)? != 0,
+        jid,
+        name,
+        is_group,
         last_ts: row.get(3)?,
         last_preview: row.get(4)?,
         unread: row.get::<_, u32>(5)?,
@@ -2676,5 +2772,55 @@ mod tests {
                 .unread_mentions,
             0
         );
+    }
+
+    #[test]
+    fn masked_phone_name_never_overwrites_real_saved_contact_and_cleans_up_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("masked.db");
+        let pn = "62811100024@s.whatsapp.net";
+        let lid = "200123456789012@lid";
+        let masked = "+62\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}\u{2219}24";
+
+        {
+            let db = Archive::open(&db_path).unwrap();
+            db.upsert_saved_contact(pn, "Rina Kusuma").unwrap();
+            // Attempting to write masked number into saved/push must be ignored.
+            db.upsert_saved_contact(pn, masked).unwrap();
+            db.upsert_push_name(pn, masked).unwrap();
+            assert_eq!(db.contact_name(pn).as_deref(), Some("Rina Kusuma"));
+
+            // Simulate legacy polluted DB rows written by an older build under LID + PN.
+            db.conn
+                .execute(
+                    "INSERT OR REPLACE INTO contacts(jid, name, saved_name, push_name)
+                     VALUES (?1, ?2, ?2, 'Rina Push')",
+                    params![lid, masked],
+                )
+                .unwrap();
+            db.upsert_lid_pair(lid, pn).unwrap();
+            // Real saved_name on PN must NEVER be overwritten by legacy masked LID row.
+            assert_eq!(db.contact_name(pn).as_deref(), Some("Rina Kusuma"));
+
+            // Now simulate polluted PN row directly in SQLite and verify Archive::open repairs it.
+            db.conn
+                .execute(
+                    "UPDATE contacts SET saved_name = ?2, name = ?2, push_name = 'Rina Push' WHERE jid = ?1",
+                    params![pn, masked],
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT OR REPLACE INTO chats(jid, name, is_group, last_ts, last_preview, unread)
+                     VALUES (?1, ?2, 0, 100, 'Halo', 0)",
+                    params![pn, masked],
+                )
+                .unwrap();
+        }
+
+        let reopened = Archive::open(&db_path).unwrap();
+        assert_eq!(reopened.contact_name(pn).as_deref(), Some("Rina Push"));
+        let chats = reopened.list_chats("", ChatFilter::All, 10).unwrap();
+        assert_eq!(chats[0].name, "Rina Push");
     }
 }

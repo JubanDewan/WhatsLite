@@ -5,7 +5,7 @@
 //! - Communicates with the Win32 UI strictly via `BackendCmd` / `UiEvent` channels and a `Waker` callback.
 //! - Never logs message bodies, phone numbers, keys, or QR payloads.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc as std_mpsc};
@@ -42,7 +42,8 @@ use crate::model::{
     BackendCmd, ChatFilter, ChatInfoDetails, ChatMessage, ChatSummary, ContactCardData,
     GroupMember, LinkState, LocationData, MAX_DOWNLOAD_BYTES, MediaMeta, MessageKind,
     MessageStatus, PAGE_SIZE, Quote, TypingActivity, UiEvent, extract_vcard_phone,
-    format_ephemeral_duration, jid_user_tag, normalize_phone_to_jid, now_unix, short_jid,
+    format_ephemeral_duration, is_placeholder_phone_name, jid_user_tag, normalize_phone_to_jid,
+    now_unix, short_jid,
 };
 use crate::safety;
 use crate::storage::Archive;
@@ -147,6 +148,7 @@ struct Worker {
     auto_sticker_inflight: usize,
     fetched_groups: HashSet<String>,
     fetched_avatars: HashSet<String>,
+    avatar_queue: VecDeque<String>,
     avatar_inflight: usize,
     connected: bool,
     logged_out: bool,
@@ -280,6 +282,7 @@ impl Worker {
             auto_sticker_inflight: 0,
             fetched_groups: HashSet::new(),
             fetched_avatars: HashSet::new(),
+            avatar_queue: VecDeque::new(),
             avatar_inflight: 0,
             connected: false,
             logged_out: false,
@@ -1029,6 +1032,7 @@ impl Worker {
                 self.emit_chats("");
                 self.sync_phone_contacts();
                 self.resolve_unnamed_groups();
+                self.drain_avatar_queue();
             }
             E::Disconnected(disc) => {
                 self.connected = false;
@@ -1283,16 +1287,18 @@ impl Worker {
                         .action
                         .full_name
                         .as_deref()
-                        .filter(|s| !s.trim().is_empty())
+                        .filter(|s| !is_placeholder_phone_name(s))
                         .or_else(|| {
                             update
                                 .action
                                 .first_name
                                 .as_deref()
-                                .filter(|s| !s.trim().is_empty())
+                                .filter(|s| !is_placeholder_phone_name(s))
                         })
                         .unwrap_or("");
-                    let _ = db.upsert_saved_contact(&jid, name);
+                    if !name.is_empty() {
+                        let _ = db.upsert_saved_contact(&jid, name);
+                    }
                 }
                 self.emit_chats("");
                 self.emit(UiEvent::ContactsUpdated);
@@ -1466,8 +1472,10 @@ impl Worker {
                                 .unwrap_or_else(|| chat.jid.clone());
                             let is_group = chat_jid.ends_with("@g.us");
                             if let Some(name) = &chat.name {
-                                if !is_group && !is_number_only(name) {
-                                    let _ = tx.upsert_saved_contact(&chat_jid, name);
+                                // HistorySync Conversation.name is only a fallback label (and may be a masked
+                                // placeholder like "+62∙∙∙∙∙∙∙∙24"); never let it overwrite saved_name!
+                                if !is_group && !is_placeholder_phone_name(name) {
+                                    let _ = tx.upsert_push_name(&chat_jid, name);
                                 }
                                 let _ = tx.upsert_chat(&ChatSummary {
                                     jid: chat_jid.clone(),
@@ -1597,6 +1605,7 @@ impl Worker {
                     self.emit(UiEvent::AvatarReady { chat_jid, path });
                     self.emit_chats_current();
                 }
+                self.drain_avatar_queue();
             }
             InternalMsg::PollVoteDecrypted {
                 chat_jid,
@@ -1673,7 +1682,7 @@ impl Worker {
                 if complete
                     && let Some(db) = &self.archive
                 {
-                    let _ = db.set_meta("contacts_synced_v1", "complete");
+                    let _ = db.set_meta("contacts_synced_v2", "complete");
                 }
                 self.emit_chats("");
                 self.emit(UiEvent::ContactsUpdated);
@@ -1698,7 +1707,7 @@ impl Worker {
         let already_synced = self
             .archive
             .as_ref()
-            .and_then(|db| db.get_meta("contacts_synced_v1").ok().flatten())
+            .and_then(|db| db.get_meta("contacts_synced_v2").ok().flatten())
             .is_some_and(|v| v == "complete");
         if already_synced {
             return;
@@ -1822,16 +1831,12 @@ impl Worker {
     }
 
     fn fetch_avatar(&mut self, chat_jid: String) {
-        if self.demo
-            || !self.connected
-            || self.avatar_inflight >= 3
-            || !self.fetched_avatars.insert(chat_jid.clone())
-        {
+        if self.demo || !self.fetched_avatars.insert(chat_jid.clone()) {
             return;
         }
         let avatars_dir = self.data_dir.join("avatars");
-        let safe_name = safety::sanitize_filename(&chat_jid, "avatar", "jpg");
-        let target = avatars_dir.join(format!("{safe_name}.jpg"));
+        let stem = safety::sanitize_filename(&chat_jid.replace(['@', '.'], "_"), "avatar", "");
+        let target = avatars_dir.join(format!("{stem}.jpg"));
         if target.is_file() {
             if let Some(db) = &self.archive {
                 let _ = db.set_chat_avatar(&chat_jid, &target);
@@ -1842,38 +1847,59 @@ impl Worker {
             });
             return;
         }
-        let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>()) else {
+        if self.avatar_queue.len() < 48 {
+            self.avatar_queue.push_back(chat_jid);
+        }
+        self.drain_avatar_queue();
+    }
+
+    fn drain_avatar_queue(&mut self) {
+        if self.demo || !self.connected {
             return;
-        };
-        self.avatar_inflight += 1;
-        let tx = self.internal_tx.clone();
-        tokio::spawn(async move {
-            let result = async {
-                let target_ref = if jid.is_group() {
-                    ProfilePictureTarget::Group(&jid)
-                } else {
-                    ProfilePictureTarget::Contact(&jid)
-                };
-                let req = ProfilePictureRequest::new(target_ref, ProfilePictureType::Preview);
-                let pic = client.pictures().lookup(req).await.ok()?.into_found()?;
-                if pic.url.is_empty() {
-                    return None;
+        }
+        while self.avatar_inflight < 3 {
+            let Some(chat_jid) = self.avatar_queue.pop_front() else {
+                break;
+            };
+            let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>()) else {
+                continue;
+            };
+            let avatars_dir = self.data_dir.join("avatars");
+            let stem = safety::sanitize_filename(&chat_jid.replace(['@', '.'], "_"), "avatar", "");
+            let target = avatars_dir.join(format!("{stem}.jpg"));
+            self.avatar_inflight += 1;
+            let tx = self.internal_tx.clone();
+            tokio::spawn(async move {
+                let result = async {
+                    let target_ref = if jid.is_group() {
+                        ProfilePictureTarget::Group(&jid)
+                    } else {
+                        ProfilePictureTarget::Contact(&jid)
+                    };
+                    let req = ProfilePictureRequest::new(target_ref, ProfilePictureType::Preview);
+                    let pic = client.pictures().lookup(req).await.ok()?.into_found()?;
+                    if pic.url.is_empty() {
+                        return None;
+                    }
+                    let resp = client
+                        .http_client()
+                        .execute(HttpRequest::get(pic.url))
+                        .await
+                        .ok()?;
+                    if resp.status_code != 200
+                        || resp.body.is_empty()
+                        || resp.body.len() > 512 * 1024
+                    {
+                        return None;
+                    }
+                    std::fs::create_dir_all(&avatars_dir).ok()?;
+                    std::fs::write(&target, &resp.body).ok()?;
+                    Some(target)
                 }
-                let resp = client
-                    .http_client()
-                    .execute(HttpRequest::get(pic.url))
-                    .await
-                    .ok()?;
-                if resp.status_code != 200 || resp.body.is_empty() || resp.body.len() > 512 * 1024 {
-                    return None;
-                }
-                std::fs::create_dir_all(&avatars_dir).ok()?;
-                std::fs::write(&target, &resp.body).ok()?;
-                Some(target)
-            }
-            .await;
-            let _ = tx.send(InternalMsg::AvatarFetched { chat_jid, result });
-        });
+                .await;
+                let _ = tx.send(InternalMsg::AvatarFetched { chat_jid, result });
+            });
+        }
     }
 
     fn save_fav_sticker(&mut self, src: &Path) {
@@ -4221,14 +4247,6 @@ fn ensure_demo_avatar(
     }
     std::fs::write(&path, bmp).ok()?;
     Some(path)
-}
-
-fn is_number_only(s: &str) -> bool {
-    let trimmed = s.trim();
-    !trimmed.is_empty()
-        && trimmed
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | ' ' | '(' | ')'))
 }
 
 /// Resolves the per-user data directory (`%LOCALAPPDATA%\WhatsLite` on Windows).
