@@ -57,12 +57,112 @@ fn create_factory() -> windows::core::Result<IWICImagingFactory> {
     unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
 }
 
-/// Decodes an image file lazily with WIC, scaling down to fit inside `max_w x max_h`
-/// while preserving aspect ratio. Returns premultiplied BGRA pixels ready for Direct2D.
+/// Decodes an image file lazily with WIC (or pure-Rust WebP decoder for `.webp` stickers/images),
+/// scaling down to fit inside `max_w x max_h` while preserving aspect ratio.
+/// Returns premultiplied BGRA pixels ready for Direct2D.
 pub fn decode_thumbnail(path: &Path, max_w: u32, max_h: u32) -> Option<DecodedThumb> {
     if !path.is_file() || max_w == 0 || max_h == 0 {
         return None;
     }
+    let is_webp = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("webp"));
+    if is_webp {
+        if let Some(decoded) = decode_webp_thumbnail(path, max_w, max_h) {
+            return Some(decoded);
+        }
+    }
+    if let Some(decoded) = decode_wic_thumbnail(path, max_w, max_h) {
+        return Some(decoded);
+    }
+    if !is_webp {
+        return decode_webp_thumbnail(path, max_w, max_h);
+    }
+    None
+}
+
+/// Pure-Rust WebP decoder (frame 1 for animated stickers) into premultiplied 32bpp BGRA.
+/// Works on every Windows 10/11 machine even without the Microsoft Store WebP Codec extension.
+fn decode_webp_thumbnail(path: &Path, max_w: u32, max_h: u32) -> Option<DecodedThumb> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > 8 * 1024 * 1024 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::new(file);
+    let mut decoder = image_webp::WebPDecoder::new(reader).ok()?;
+    let (src_w, src_h) = decoder.dimensions();
+    if src_w == 0 || src_h == 0 || src_w > 4096 || src_h > 4096 {
+        return None;
+    }
+    let has_alpha = decoder.has_alpha();
+    let buf_len = decoder.output_buffer_size()?;
+    if buf_len > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut raw = vec![0u8; buf_len];
+    decoder.read_image(&mut raw).ok()?;
+
+    let (dst_w, dst_h) = fit_dimensions(src_w, src_h, max_w, max_h);
+    let bpp = if has_alpha { 4usize } else { 3usize };
+    let expected = (src_w as usize).checked_mul(src_h as usize)?.checked_mul(bpp)?;
+    if raw.len() < expected {
+        return None;
+    }
+
+    let mut out = vec![0u8; (dst_w as usize).checked_mul(dst_h as usize)?.checked_mul(4)?];
+    for dy in 0..dst_h {
+        let sy_f = ((dy as f64 + 0.5) * (src_h as f64) / (dst_h as f64) - 0.5)
+            .clamp(0.0, (src_h - 1) as f64);
+        let sy0 = sy_f.floor() as u32;
+        let sy1 = (sy0 + 1).min(src_h - 1);
+        let fy = sy_f - sy0 as f64;
+        for dx in 0..dst_w {
+            let sx_f = ((dx as f64 + 0.5) * (src_w as f64) / (dst_w as f64) - 0.5)
+                .clamp(0.0, (src_w - 1) as f64);
+            let sx0 = sx_f.floor() as u32;
+            let sx1 = (sx0 + 1).min(src_w - 1);
+            let fx = sx_f - sx0 as f64;
+
+            let sample = |x: u32, y: u32| -> [f64; 4] {
+                let idx = ((y as usize) * (src_w as usize) + (x as usize)) * bpp;
+                let r = raw[idx] as f64;
+                let g = raw[idx + 1] as f64;
+                let b = raw[idx + 2] as f64;
+                let a = if has_alpha { raw[idx + 3] as f64 } else { 255.0 };
+                [r, g, b, a]
+            };
+            let p00 = sample(sx0, sy0);
+            let p10 = sample(sx1, sy0);
+            let p01 = sample(sx0, sy1);
+            let p11 = sample(sx1, sy1);
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let r = (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11).round().clamp(0.0, 255.0) as u32;
+            let g = (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11).round().clamp(0.0, 255.0) as u32;
+            let b = (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11).round().clamp(0.0, 255.0) as u32;
+            let a = (p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11).round().clamp(0.0, 255.0) as u32;
+
+            // Direct2D expects premultiplied alpha in BGRA byte order.
+            let di = ((dy as usize) * (dst_w as usize) + (dx as usize)) * 4;
+            out[di] = ((b * a + 127) / 255) as u8;
+            out[di + 1] = ((g * a + 127) / 255) as u8;
+            out[di + 2] = ((r * a + 127) / 255) as u8;
+            out[di + 3] = a as u8;
+        }
+    }
+    Some(DecodedThumb {
+        width: dst_w,
+        height: dst_h,
+        pixels: out,
+    })
+}
+
+fn decode_wic_thumbnail(path: &Path, max_w: u32, max_h: u32) -> Option<DecodedThumb> {
     let wide = to_wide(&path.to_string_lossy());
     unsafe {
         let factory = create_factory().ok()?;
@@ -256,5 +356,33 @@ mod tests {
         let wp_out = dir.path().join("wallpaper.png");
         prepare_wallpaper_cache(&png_path, &wp_out).unwrap();
         assert!(wp_out.is_file());
+    }
+
+    #[test]
+    fn webp_decoder_decodes_sticker_with_alpha_and_scales_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let webp_path = dir.path().join("sticker.webp");
+        let (w, h) = (32u32, 32u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            let x = (i as u32) % w;
+            if x < 16 {
+                // Opaque emerald pixel
+                px.copy_from_slice(&[0, 168, 132, 255]);
+            } else {
+                // Fully transparent pixel
+                px.copy_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+        let mut out_file = std::fs::File::create(&webp_path).unwrap();
+        let enc = image_webp::WebPEncoder::new(&mut out_file);
+        enc.encode(&rgba, w, h, image_webp::ColorType::Rgba8).unwrap();
+
+        let decoded = decode_thumbnail(&webp_path, 16, 16).unwrap();
+        assert_eq!((decoded.width, decoded.height), (16, 16));
+        // Left-most pixel is opaque emerald in BGRA order; right-most is transparent.
+        assert_eq!(decoded.pixels[3], 255);
+        let right_idx = (15 * 4) as usize;
+        assert_eq!(decoded.pixels[right_idx + 3], 0);
     }
 }

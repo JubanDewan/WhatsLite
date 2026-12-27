@@ -412,6 +412,12 @@ impl D2dRenderer {
                             let _ = layout.SetDrawingEffect(&self.link_brush, range);
                         }
                     }
+                    SpanKind::Mention => {
+                        let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range);
+                        if apply_link_brush {
+                            let _ = layout.SetDrawingEffect(&self.link_brush, range);
+                        }
+                    }
                 }
             }
             Some(layout)

@@ -26,7 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const APP_NAME: &str = "WhatsLite";
-pub const APP_VERSION: &str = "0.4.0";
+pub const APP_VERSION: &str = "0.5.0";
 pub const UNINSTALL_REG_KEY: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\WhatsLite";
 pub const RUN_REG_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";

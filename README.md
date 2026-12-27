@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.4.0-00A884?style=flat-square" alt="Version 0.4.0" />
+  <img src="https://img.shields.io/badge/Version-0.5.0-00A884?style=flat-square" alt="Version 0.5.0" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-1E2630?style=flat-square&logo=windows" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Built%20with-Rust%20%2B%20Win32%20Direct2D-1E2630?style=flat-square&logo=rust" alt="Rust + Win32 Direct2D" />
   <img src="https://img.shields.io/badge/External%20DLLs-0-00A884?style=flat-square" alt="Zero External DLLs" />
@@ -12,7 +12,7 @@
 
 <p align="center">
   <strong>Klien WhatsApp desktop native untuk Windows yang super ringan — tanpa Electron, tanpa WebView2, tanpa telemetri.</strong><br />
-  Dirancang agar tetap responsif di laptop spesifikasi rendah (RAM 4 GB) dengan konsumsi memori ~13 MB aktif, <strong>&lt; 1 MB Working Set saat di System Tray</strong>, dan 0% CPU saat idle.
+  Dirancang agar tetap responsif di laptop spesifikasi rendah (RAM 4 GB) dengan konsumsi memori ~13,6 MB aktif, <strong>Auto-Trim RAM saat di System Tray</strong>, dan 0% CPU saat idle.
 </p>
 
 <p align="center">
@@ -30,17 +30,29 @@
 ## Tampilan
 
 <p align="center">
-  <img src="docs/assets/screenshot-chat.png" alt="Tampilan utama WhatsLite v0.4.0 dengan chip filter chat, indikator pin dan mute, pemisah tanggal, format teks WhatsApp, tautan klik-langsung, dan centang terbaca" width="92%" />
+  <img src="docs/assets/screenshot-chat.png" alt="Tampilan utama WhatsLite v0.5.0 dengan tombol Setting di pojok kanan atas, stiker WebP transparan, indikator pesan sementara, kartu View Once, dan badge @ mention di sidebar" width="92%" />
   <br />
-  <sub><em>Tampilan utama WhatsLite v0.4.0 (mode demo offline) — chip filter cepat (Semua/Belum/Grup/Arsip), chat tersemat (📌) & dibisukan (🔇), pemisah tanggal, emoji berwarna Segoe UI, format teks WhatsApp, kutipan klik-lompat, dan centang biru.</em></sub>
+  <sub><em>Tampilan utama WhatsLite v0.5.0 (mode demo offline) — header rapi dengan tombol <strong>Setting</strong> terpusat di pojok kanan atas, stiker WebP transparan, indikator timer <strong>Pesan sementara</strong>, kartu <strong>Foto sekali lihat</strong>, badge <strong>@</strong> di sidebar, chip filter chat, dan centang terbaca.</em></sub>
 </p>
 
 <table>
   <tr>
     <td width="50%" align="center">
+      <img src="docs/assets/screenshot-gallery.png" alt="Panel Galeri Media, Dokumen, dan Tautan per chat di WhatsLite v0.5.0" width="100%" />
+      <br />
+      <sub><strong>Panel Galeri Media, Dokumen & Tautan</strong> — akses langsung seluruh foto, dokumen, dan link di chat aktif dari query SQLite lokal tanpa scroll panjang (memori dilepas ke 0 KB saat ditutup).</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/screenshot-mention.png" alt="Popup Mention @Anggota di grup dengan navigasi keyboard ringan di WhatsLite v0.5.0" width="100%" />
+      <br />
+      <sub><strong>Mention <code>@Anggota</code> di Grup & Badge <code>@</code></strong> — ketik <code>@</code> di grup untuk menandai anggota lewat popup Direct2D ringan (<code>↑↓</code> + <code>Enter</code>/<code>Tab</code>) lengkap dengan penandaan <code>@</code> di daftar chat.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
       <img src="docs/assets/screenshot-theme.png" alt="Kustomisasi tema OLED, warna aksen Ocean Blue, dan wallpaper gambar area chat di WhatsLite" width="100%" />
       <br />
-      <sub><strong>Kustomisasi Tema, Warna & Wallpaper</strong> — mode <strong>OLED Hitam Pekat</strong> + aksen <strong>Ocean Blue</strong> (atau warna bebas) + wallpaper gambar area chat via Windows WIC dengan peredupan otomatis.</sub>
+      <sub><strong>Kustomisasi Tema, Warna & Wallpaper</strong> — diakses dari menu <strong>Setting</strong>: mode <strong>OLED Hitam Pekat</strong> + aksen <strong>Ocean Blue</strong> (atau warna bebas) + wallpaper gambar area chat via Windows WIC.</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/screenshot-photo.png" alt="Pratinjau foto lazy di dalam bubble chat dan wallpaper pola prosedural 0 KB RAM" width="100%" />
@@ -51,72 +63,66 @@
 </table>
 
 <p align="center">
-  <img src="docs/assets/screenshot-installer.png" alt="Installer GUI native Win32 WhatsLite Setup 0.4.0" width="460" />
+  <img src="docs/assets/screenshot-installer.png" alt="Installer GUI native Win32 WhatsLite Setup 0.5.0" width="460" />
   <br />
-  <sub><strong>Installer Native Win32 (4,64 MB)</strong> — per-user tanpa hak Administrator, terdaftar di Installed Apps & dilengkapi uninstaller bersih.</sub>
+  <sub><strong>Installer Native Win32 (4,75 MB)</strong> — per-user tanpa hak Administrator, terdaftar di Installed Apps & dilengkapi uninstaller bersih.</sub>
 </p>
 
 ---
 
 ## Fitur Utama
 
-### Kustomisasi Tampilan Ringan
-- **Tema & Warna Aksen Bebas (`Tema`):** Pilih mode **Otomatis (Ikuti Windows)**, **Gelap**, **Terang**, atau **OLED Hitam Pekat**, lengkap dengan 7 preset warna aksen (Emerald, Ocean Blue, Violet, Coral, Amber, Rose, Slate) serta **pemilih warna kustom native Windows** (`ChooseColorW`). Warna bubble dan aksen diturunkan otomatis agar kontras teks tetap nyaman dibaca.
-- **Wallpaper Area Chat Hemat RAM:** Pilih **Warna Polos**, **Pola Halus** (digambar prosedural Direct2D dengan **0 KB** RAM tambahan), atau **Pilih Gambar...** (otomatis di-resize lewat Windows WIC maks. `1280×800` PNG dan disimpan sebagai 1 bitmap aktif dengan pengatur peredupan `20%`–`80%`).
-- **Zoom Ukuran Teks (`Ctrl++` / `Ctrl+-` / `Ctrl+0`):** Atur skala teks percakapan 80%–150% (tersimpan otomatis) dan mendukung penuh layar DPI tinggi (125%–200%).
+### Header Ringkas & Menu `Setting` Terpusat
+- **Tombol `Setting` di Pojok Kanan Atas:** Menyatukan **Always-on-Top (`Ctrl+T`)**, **Sembunyikan ke Tray (`Ctrl+M`)**, **Tema & Warna**, **Wallpaper Area Chat**, **Ukuran Huruf (`80%–150%`)**, serta **Putuskan Tautan / Tautkan QR** dalam satu menu popup native Win32 (**0 KB RAM tambahan**). Header percakapan tetap bersih dan lega (`Cari`, `Galeri`, `+ File`, `Setting`).
+- **Kustomisasi Warna & Tema:** 4 mode tema (**Otomatis**, **Gelap**, **Terang**, **OLED Hitam Pekat**), 7 preset warna aksen, dan **pemilih warna bebas native Windows** (`ChooseColorW`) yang menurunkan warna bubble & kontras teks otomatis.
+- **Wallpaper Area Chat Hemat RAM:** Pilihan **Warna Polos**, **Pola Halus** (prosedural Direct2D, **0 KB RAM**), atau **Pilih Foto Wallpaper...** (di-resize otomatis via WIC maks. `1280×800` PNG dengan kontrol peredupan `20%`–`80%`).
 
-### Navigasi & Produktivitas Harian
-- **Filter Cepat, Pin, Mute, Arsip & Draft:** Chip filter instan (`Semua`, `Belum`, `Grup`, `Arsip`), klik kanan chat untuk **Pin (`📌`)**, **Bisukan (`🔇`)**, **Arsipkan**, atau **Tandai Belum/Sudah Dibaca** (tersinkronisasi dua arah dengan HP melalui `whatsapp-rust`). Ketikan yang belum dikirim tersimpan otomatis per chat sebagai **`[Draft]`**.
-- **Pemisah Tanggal, Lompat ke Bawah & Klik Kutipan:** Pembatas hari (`Hari ini`, `Kemarin`, tanggal lokal), tombol melayang **`↓`** saat menggulir ke atas (lengkap dengan penghitung pesan baru), serta **klik kotak kutipan** untuk melompat dan menyorot pesan aslinya.
-- **Pencarian di Dalam Chat (`Ctrl+F`), Chat Baru (`Ctrl+N`) & Pesan ke Diri Sendiri (`Saya`):** Cari kata kunci di percakapan aktif dengan navigasi `↑`/`↓`, mulai chat langsung dari nomor HP (format lokal `08...` otomatis menjadi `628...`), dan buka chat pribadi 1-klik lewat tombol **`Saya`**.
-- **Mode Fokus (`Ctrl+\`) & Always-on-Top (`Ctrl+T`):** Sembunyikan sidebar untuk layar sempit/split-screen dan sematkan jendela di atas aplikasi lain saat multitasking.
+### Stiker, Galeri Chat, Privasi & Grup (Baru di v0.5.0)
+- **Tampilan Stiker WebP Native (Hemat RAM):** Mendukung stiker WhatsApp `.webp` (statis maupun pratinjau frame pertama stiker animasi) dengan transparansi alpha penuh lewat decoder pure-Rust ultra-kecil (`image-webp`, **0 DLL eksternal** — tetap jalan di Windows 10/11 tanpa ekstensi WebP Store). Stiker diunduh malas maksimal 4 terbaru di chat aktif, di-decode pada ukuran ringkas (`148×148` px, ~87 KB/stiker), berbagi cache LRU maks. **8 bitmap**, dan langsung dilepas saat ke tray.
+- **Panel Galeri Media, Dokumen & Tautan (`Galeri`):** Tombol ringkas di header untuk menelusuri semua **Media** (Foto/Video), **Dokumen**, dan **Tautan** di percakapan aktif langsung dari SQLite lokal, lengkap dengan tombol `↗` untuk melompat ke pesan aslinya. Seluruh daftar langsung dibebaskan (`shrink_to_fit`) saat panel ditutup.
+- **Indikator Pesan Sementara & Media View Once:** Menampilkan badge **`⏱ Pesan sementara 24 jam / 7 hari / 90 hari`** di header saat chat memakai timer hapus otomatis, serta kartu khusus **`① Foto/Video/Audio sekali lihat`** tanpa menyimpan thumbnail atau file ke disk/RAM.
+- **Mention `@Anggota` di Grup & Badge `@` di Sidebar:** Ketik **`@`** di grup untuk memunculkan popup ringan daftar anggota grup (pilih dengan `↑`/`↓` lalu `Enter`/`Tab` atau klik) yang mengirim tag mention resmi WhatsApp (`mentioned_jid`). Grup yang menyebut Anda menampilkan badge **`@`** jelas di sidebar.
 
-### Pesan, Media & Sinkronisasi
-- **Penautan Fleksibel & Offline-First:** Tautkan perangkat via **QR Code** atau **kode nomor HP** (8 digit). Seluruh arsip chat & kontak tersimpan lokal di SQLite (mode WAL) sehingga riwayat terbuka instan bahkan saat offline.
-- **Nama Kontak Sinkron dengan HP:** Menyinkronkan buku alamat WhatsApp (`CriticalUnblockLow`) secara otomatis sehingga nama kontak & pengirim di grup cocok dengan yang tersimpan di HP Anda.
-- **Paste Screenshot & File (`Ctrl+V`):** Tempel langsung tangkapan layar (`Win+Shift+S`, PrintScreen, *Copy Image* browser) atau file salinan dari File Explorer ke kotak pesan — otomatis di-encode ke PNG melalui Windows WIC tanpa library tambahan.
-- **Bar Pratinjau Multi-File + Caption:** Seret (*drag-and-drop*) hingga 10 file sekaligus, paste gambar, atau pilih banyak file lewat `+ File` / `Ctrl+O`. Semua file masuk ke bar pratinjau dulu (bisa hapus per file atau tulis caption) sebelum benar-benar dikirim.
-- **Pratinjau Foto Lazy (Hemat RAM):** Thumbnail foto tampil langsung di dalam gelembung chat (termasuk pratinjau `jpeg_thumbnail` sebelum unduh HD) dengan cache LRU ketat maksimal **8 bitmap aktif**. Klik foto untuk unduh HD atau buka penuh di Windows Photos.
-- **Edit, Hapus, Centang Terbaca & Mengetik:** Klik kanan pesan untuk **Balas**, **Edit pesan**, **Reaksi**, **Hapus untuk saya** (sinkron antar perangkat), dan **Hapus untuk semua**. Dilengkapi status centang real-time (`◷`, `✓`, `✓✓`, `✓✓` biru), label `diedit`, serta indikator **"sedang mengetik..."**.
-- **Format Teks WhatsApp & Tautan Klik-Langsung:** Merender `*tebal*`, `_miring_`, `~coret~`, `` `kode` ``, ```` ```blok kode``` ````, dan emoji berwarna secara native melalui DirectWrite, lengkap dengan deteksi tautan `http://` / `https://` yang aman.
-
-### Efisiensi Background & Keandalan
-- **Auto-Trim RAM di System Tray:** Saat disembunyikan ke tray (`Tray` / `Ctrl+M`), WhatsLite langsung melepas cache thumbnail serta bitmap wallpaper lalu memangkas *Working Set* ke **< 1 MB** sambil tetap menerima notifikasi & kedip taskbar halus (`FlashWindowEx`) untuk chat yang tidak dibisukan.
-- **Auto-Reconnect Pasca Sleep/Hibernate:** Mendeteksi event bangun sistem Windows (`WM_POWERBROADCAST`) untuk langsung memulihkan koneksi WhatsApp tanpa perlu restart aplikasi.
+### Navigasi, Media & Efisiensi Harian
+- **Filter Cepat, Pin, Mute, Arsip & Draft:** Chip filter instan (`Semua`, `Belum`, `Grup`, `Arsip`), klik kanan chat untuk **Pin (`📌`)**, **Bisukan (`🔇`)**, **Arsipkan**, atau **Tandai Belum/Sudah Dibaca** (sinkron dua arah dengan HP), plus **Draft otomatis** per chat.
+- **Pemisah Tanggal, Lompat ke Bawah (`↓`), Klik Kutipan, `Ctrl+F`, `Ctrl+N` & `Saya`:** Navigasi percakapan cepat lengkap dengan pencarian di dalam chat, mulai chat dari nomor HP (`08...` → `628...`), dan tombol 1-klik **Pesan ke Diri Sendiri**.
+- **Paste Screenshot (`Ctrl+V`) & Drag-and-Drop Multi-File:** Tempel tangkapan layar (`Win+Shift+S`) atau seret hingga 10 file sekaligus ke bar pratinjau + caption sebelum dikirim.
+- **Edit, Hapus, Centang Terbaca, Format Teks & Link:** Mendukung Edit, Hapus untuk saya/semua, centang biru real-time, indikator mengetik, format `*tebal*`/`_miring_`/`~coret~`/`` `kode` ``, emoji berwarna, serta tautan `https://` tervalidasi.
+- **Auto-Trim RAM di System Tray & Auto-Reconnect Pasca Sleep:** Melepas cache thumbnail + wallpaper dan memangkas *Working Set* saat disembunyikan ke tray, serta memulihkan koneksi otomatis saat Windows bangun dari Sleep/Hibernate (`WM_POWERBROADCAST`).
 
 ---
 
 ## Performa Terukur
 
-Diukur langsung pada rilis **WhatsLite v0.4.0** (`x86_64-pc-windows-gnu`, `opt-level = "z"`, LTO, stripped):
+Diukur langsung pada rilis **WhatsLite v0.5.0** (`x86_64-pc-windows-gnu`, `opt-level = "z"`, LTO, stripped):
 
-| Metrik | WhatsLite v0.4.0 | Klien Berbasis Electron / WebView (Umum) |
+| Metrik | WhatsLite v0.5.0 | Klien Berbasis Electron / WebView (Umum) |
 | :--- | :--- | :--- |
-| **Ukuran Installer** | **4,64 MB** (`WhatsLite-Setup-0.4.0.exe`) | ~80 – 150 MB |
-| **Ukuran Binary `.exe`** | **9,43 MB** (tunggal, portabel) | ~200 – 450 MB terpasang |
-| **Konsumsi RAM Aktif (Private)** | **~13,0 MB** (~23,6 MB Working Set; ~17,4 MB dgn wallpaper HD) | ~300 – 700+ MB |
-| **Konsumsi RAM di System Tray (WS)** | **~0,2 – 5 MB** (Auto-Trim `SetProcessWorkingSetSize`) | ~150 – 400+ MB |
+| **Ukuran Installer** | **4,75 MB** (`WhatsLite-Setup-0.5.0.exe`) | ~80 – 150 MB |
+| **Ukuran Binary `.exe`** | **9,68 MB** (tunggal, portabel) | ~200 – 450 MB terpasang |
+| **Konsumsi RAM Aktif (Private)** | **~13,6 MB** *(+0,6 MB saat Galeri terbuka; ~17 MB dgn wallpaper HD)* | ~300 – 700+ MB |
+| **Konsumsi RAM di System Tray** | **Auto-Trim** (`SetProcessWorkingSetSize` + lepas seluruh cache bitmap) | ~150 – 400+ MB |
 | **Konsumsi CPU saat Idle** | **0%** (event-driven `GetMessageW`) | 1 – 5% |
 | **Dependensi DLL Eksternal** | **0** (hanya DLL bawaan Windows) | Bundel Chromium + Node.js |
-| **Cache Bitmap Aktif** | Maks. **8 thumbnail** + **1 wallpaper** (dilepas di tray) | Tidak dibatasi / browser heap |
+| **Cache Bitmap Aktif** | Maks. **8 bitmap** (foto + stiker + galeri) + **1 wallpaper** (dilepas di tray) | Tidak dibatasi / browser heap |
 
 ---
 
 ## Instalasi
 
 ### 1. Menggunakan Installer Windows (Disarankan)
-1. Unduh `WhatsLite-Setup-0.4.0.exe` dari halaman **Releases**.
+1. Unduh `WhatsLite-Setup-0.5.0.exe` dari halaman **Releases**.
 2. Jalankan installer — **tidak memerlukan hak Administrator (tanpa UAC)**, terpasang rapi di `%LOCALAPPDATA%\Programs\WhatsLite`.
 3. Pilih opsi shortcut Start Menu, Desktop, atau autostart saat Windows menyala, lalu klik **Pasang**.
 
 Untuk instalasi otomatis (*silent*):
 ```powershell
-.\WhatsLite-Setup-0.4.0.exe --silent
+.\WhatsLite-Setup-0.5.0.exe --silent
 ```
 Opsi CLI tambahan: `--dir <folder>`, `--no-shortcuts`, `--no-launch`, `--no-register`.
 
 ### 2. Mode Portabel / Mode Demo Offline
-Jalankan langsung `whatslite.exe`, atau coba seluruh antarmuka tanpa menautkan akun WhatsApp dengan mode demo:
+Jalankan langsung `whatslite.exe`, atau coba seluruh antarmuka (stiker WebP, View Once, Galeri, `@mention`, dan tema) tanpa menautkan akun WhatsApp:
 ```powershell
 .\whatslite.exe --demo
 ```
@@ -130,7 +136,8 @@ Buka **Settings → Installed Apps → WhatsLite → Uninstall** (atau jalankan 
 
 | Pintasan | Fungsi |
 | :--- | :--- |
-| `Enter` / `Shift+Enter` | Kirim pesan (atau simpan edit / kirim file staged) / Baris baru |
+| `Enter` / `Shift+Enter` | Kirim pesan (atau sisipkan `@mention` saat popup terbuka) / Baris baru |
+| `@` di grup | Buka popup tag `@Anggota` (`↑`/`↓` pilih, `Enter`/`Tab` sisipkan, `Esc` tutup) |
 | `Ctrl+V` | Tempel screenshot, file dari Explorer, atau teks ke kotak pesan |
 | `Ctrl+O` | Buka pemilih file (mendukung banyak file sekaligus) |
 | `Ctrl+K` | Fokus ke pencarian global chat & pesan lokal |
@@ -141,7 +148,7 @@ Buka **Settings → Installed Apps → WhatsLite → Uninstall** (atau jalankan 
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Perbesar / perkecil / reset ukuran teks percakapan (80%–150%) |
 | `Alt+↑` / `Alt+↓` | Pindah ke percakapan sebelumnya / berikutnya |
 | `Ctrl+M` | Sembunyikan jendela ke System Tray & trim RAM otomatis |
-| `Esc` | Tutup pencarian, chat baru, mode edit, file staged, atau kutipan balasan |
+| `Esc` | Tutup popup `@mention`, pencarian, Galeri, chat baru, mode edit, file staged, atau balasan |
 | `Klik` pada kotak kutipan | Lompat dan sorot pesan asli yang dikutip |
 | `Klik Ganda` pada pesan | Balas cepat pesan tersebut |
 | `Klik Kanan` pada chat | Menu Sematkan (Pin), Bisukan (Mute), Arsipkan, Tandai Belum/Sudah Dibaca |
@@ -157,14 +164,14 @@ Buka **Settings → Installed Apps → WhatsLite → Uninstall** (atau jalankan 
 
 ### Menjalankan Tes & Build Aplikasi
 ```powershell
-# Jalankan seluruh unit test (21 test offline)
+# Jalankan seluruh unit test (24 test offline)
 cargo test
 
 # Build executable rilis teroptimasi -> target\release\whatslite.exe
 cargo build --release
 ```
 
-### Membangun Installer (`dist\WhatsLite-Setup-0.4.0.exe`)
+### Membangun Installer (`dist\WhatsLite-Setup-0.5.0.exe`)
 Satu perintah berikut membangun `whatslite.exe`, `whatslite-uninstall.exe`, mengompres payload dengan DEFLATE, lalu menyusun installer native Win32:
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\build-installer.ps1
@@ -177,7 +184,7 @@ powershell -ExecutionPolicy Bypass -File packaging\build-installer.ps1
 
 ```mermaid
 flowchart LR
-    UI["Win32 Event Loop<br/>Direct2D + DirectWrite + WIC<br/>(0% Idle CPU, Auto-Trim Tray)"]
+    UI["Win32 Event Loop<br/>Direct2D + DirectWrite + WIC + WebP<br/>(0% Idle CPU, LRU 8 Bitmaps, Auto-Trim Tray)"]
     Waker["Win32 PostMessage Waker"]
     Worker["Single-Thread Tokio Worker<br/>(backend.rs)"]
     WA["whatsapp-rust<br/>(Protokol E2E WhatsApp)"]
@@ -189,15 +196,15 @@ flowchart LR
     Worker <--> DB
 ```
 
-- **UI Thread (`src/ui/`):** 100% event-driven (`GetMessageW`), tanpa polling frame 60 fps. Merender tema kustom, wallpaper, teks, emoji berwarna, format WhatsApp, dan thumbnail lewat Direct2D/DirectWrite + WIC.
-- **Backend Thread (`src/backend.rs`):** Satu thread Tokio (`current_thread`) menangani koneksi `whatsapp-rust`, sinkronisasi kontak/pin/arsip/mute/riwayat, serta arsip SQLite lokal dengan paginasi malas (`PAGE_SIZE = 40`).
-- **Keamanan Lapisan Shell (`src/safety.rs`):** Sanitasi nama file anti-BiDi/path-traversal, *allowlist* ekstensi lampiran (file berbahaya seperti `.exe`/`.bat`/`.ps1` hanya ditunjukkan di Explorer, tidak pernah dieksekusi), serta validasi ketat URL `http://` & `https://`.
+- **UI Thread (`src/ui/`):** 100% event-driven (`GetMessageW`), tanpa polling frame 60 fps. Merender menu `Setting`, panel `Galeri`, popup `@mention`, stiker WebP alpha, tema kustom, wallpaper, teks berformat, dan thumbnail lewat Direct2D/DirectWrite + WIC + `image-webp`.
+- **Backend Thread (`src/backend.rs`):** Satu thread Tokio (`current_thread`) menangani koneksi `whatsapp-rust`, sinkronisasi kontak/grup/pin/arsip/mute/timer/riwayat, unduh stiker & lampiran terbatas, serta arsip SQLite lokal dengan paginasi malas (`PAGE_SIZE = 40`).
+- **Keamanan Lapisan Shell (`src/safety.rs`):** Sanitasi nama file anti-BiDi/path-traversal, *allowlist* ekstensi lampiran, proteksi media View Once agar tidak pernah disimpan ke disk, serta validasi ketat URL `http://` & `https://`.
 
 ---
 
 ## Privasi, Batasan & Penafian
 
-- **100% Lokal & Bebas Telemetri:** Tidak ada server perantara, tidak ada analitik, dan tidak ada pengiriman isi pesan ke pihak ketiga. Sesi, konfigurasi tampilan, wallpaper, dan arsip hanya tersimpan di `%LOCALAPPDATA%\WhatsLite`.
+- **100% Lokal & Bebas Telemetri:** Tidak ada server perantara, tidak ada analitik, dan tidak ada pengiriman isi pesan ke pihak ketiga. Sesi, konfigurasi tampilan, wallpaper, stiker tercache, dan arsip hanya tersimpan di `%LOCALAPPDATA%\WhatsLite`.
 - **Tanpa Otomasi / Bot:** WhatsLite dirancang khusus untuk penggunaan pribadi secara manual. Tidak menyediakan fitur auto-reply, pesan terjadwal, broadcast massal, atau API bot agar akun tetap aman dan mematuhi ketentuan WhatsApp.
 - **Penafian:** WhatsLite adalah proyek klien open-source independen yang menggunakan pustaka protokol [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) dan **tidak berafiliasi, disponsori, atau didukung oleh WhatsApp LLC maupun Meta Platforms, Inc.**
 

@@ -23,7 +23,8 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_UP,
+    GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
+    VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -46,8 +47,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::backend::BackendHandle;
 use crate::model::{
-    AppearanceConfig, BackendCmd, ChatFilter, ChatMessage, ChatSummary, EditTarget, LinkState,
-    MessageKind, PAGE_SIZE, PendingFile, Quote, ThemeMode, TypingActivity, UiEvent, WallpaperKind,
+    AppearanceConfig, BackendCmd, ChatFilter, ChatMessage, ChatSummary, EditTarget, GalleryItem,
+    GalleryTab, GroupMember, LinkState, MessageKind, PAGE_SIZE, PendingFile, Quote, ThemeMode,
+    TypingActivity, UiEvent, WallpaperKind,
 };
 use crate::ui::d2d::D2dRenderer;
 use crate::ui::paint::{
@@ -75,6 +77,12 @@ const WM_APP_HOTKEY_ZOOM_RESET: u32 = WM_APP + 17;
 const WM_APP_INCHAT_NEXT: u32 = WM_APP + 18;
 const WM_APP_INCHAT_PREV: u32 = WM_APP + 19;
 const WM_APP_NEWCHAT_SUBMIT: u32 = WM_APP + 20;
+const WM_APP_MENTION_UP: u32 = WM_APP + 21;
+const WM_APP_MENTION_DOWN: u32 = WM_APP + 22;
+const WM_APP_MENTION_ACCEPT: u32 = WM_APP + 23;
+
+const EM_GETSEL: u32 = 0x00B0;
+const EM_SETSEL: u32 = 0x00B1;
 
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -128,6 +136,10 @@ const THEME_ZOOM_IN: u32 = 2250;
 const THEME_ZOOM_OUT: u32 = 2251;
 const THEME_ZOOM_RESET: u32 = 2252;
 const THEME_RESET_ALL: u32 = 2299;
+const SETTINGS_TOPMOST: u32 = 2260;
+const SETTINGS_TRAY: u32 = 2261;
+const SETTINGS_LOGOUT: u32 = 2262;
+const SETTINGS_RELINK: u32 = 2263;
 
 const TRAY_OPEN: u32 = 3001;
 const TRAY_QUIT: u32 = 3002;
@@ -168,6 +180,15 @@ struct AppState {
     inchat_match_label: String,
     highlight_msg_id: Option<String>,
     unread_below: u32,
+    gallery_open: bool,
+    gallery_tab: GalleryTab,
+    gallery_items: Vec<GalleryItem>,
+    gallery_scroll: i32,
+    group_members: Vec<GroupMember>,
+    mention_candidates: Vec<GroupMember>,
+    mention_selected: usize,
+    mention_token_range: Option<(usize, usize)>,
+    pending_mentions: Vec<GroupMember>,
     chats: Vec<ChatSummary>,
     active_chat: Option<String>,
     messages: Vec<ChatMessage>,
@@ -217,6 +238,7 @@ impl AppState {
             self.sidebar_hidden,
             self.inchat_search_open,
             self.new_chat_open,
+            self.gallery_open,
         );
         // SAFETY: child HWNDs belong to this window and remain valid until WM_DESTROY.
         unsafe {
@@ -327,6 +349,7 @@ impl AppState {
                                 self.msg_scroll = 0;
                             }
                         }
+                        self.queue_visible_stickers();
                     }
                 }
                 UiEvent::MessageIncoming {
@@ -346,6 +369,15 @@ impl AppState {
                             } else if !message.from_me {
                                 self.unread_below = self.unread_below.saturating_add(1);
                             }
+                        }
+                        if message.kind == MessageKind::Sticker {
+                            self.queue_visible_stickers();
+                        }
+                        if self.gallery_open {
+                            self.backend.send(BackendCmd::LoadGallery {
+                                chat_jid: chat_jid.clone(),
+                                tab: self.gallery_tab,
+                            });
                         }
                         if self.inchat_search_open {
                             self.refresh_inchat_matches(false);
@@ -376,21 +408,31 @@ impl AppState {
                     path,
                     open_after,
                 } => {
-                    if self.active_chat.as_deref() == Some(chat_jid.as_str())
-                        && let Some(msg) = self.messages.iter_mut().find(|m| m.id == msg_id)
-                        && let Some(media) = &mut msg.media
-                    {
-                        media.local_path = Some(path.clone());
+                    let mut was_sticker = false;
+                    if self.active_chat.as_deref() == Some(chat_jid.as_str()) {
+                        if let Some(msg) = self.messages.iter_mut().find(|m| m.id == msg_id) {
+                            was_sticker = msg.kind == MessageKind::Sticker;
+                            if let Some(media) = &mut msg.media {
+                                media.local_path = Some(path.clone());
+                            }
+                        }
+                        for item in &mut self.gallery_items {
+                            if item.msg_id == msg_id {
+                                item.local_path = Some(path.clone());
+                            }
+                        }
                     }
                     self.d2d.clear_thumb_cache();
-                    self.notice = Some((
-                        if open_after {
-                            "Lampiran selesai diunduh.".into()
-                        } else {
-                            "Foto selesai diunduh — klik foto untuk membuka ukuran penuh.".into()
-                        },
-                        false,
-                    ));
+                    if open_after || !was_sticker {
+                        self.notice = Some((
+                            if open_after {
+                                "Lampiran selesai diunduh.".into()
+                            } else {
+                                "Foto selesai diunduh — klik foto untuk membuka ukuran penuh.".into()
+                            },
+                            false,
+                        ));
+                    }
                     if open_after {
                         dialogs::open_attachment_safely(self.hwnd, &path);
                     }
@@ -466,10 +508,33 @@ impl AppState {
                     if let Some(active) = self.active_chat.clone() {
                         let count = self.messages.len().max(PAGE_SIZE);
                         self.backend.send(BackendCmd::LoadMessages {
-                            chat_jid: active,
+                            chat_jid: active.clone(),
                             before_ts: None,
                             limit: count,
                         });
+                        if active.ends_with("@g.us") {
+                            self.backend
+                                .send(BackendCmd::LoadGroupMembers { chat_jid: active });
+                        }
+                    }
+                }
+                UiEvent::GalleryLoaded {
+                    chat_jid,
+                    tab,
+                    items,
+                } => {
+                    if self.gallery_open
+                        && self.active_chat.as_deref() == Some(chat_jid.as_str())
+                        && self.gallery_tab == tab
+                    {
+                        self.gallery_items = items;
+                        self.gallery_scroll = 0;
+                    }
+                }
+                UiEvent::GroupMembersLoaded { chat_jid, members } => {
+                    if self.active_chat.as_deref() == Some(chat_jid.as_str()) {
+                        self.group_members = members;
+                        self.update_mention_candidates();
                     }
                 }
                 UiEvent::AppearanceLoaded(cfg) => {
@@ -680,6 +745,16 @@ impl AppState {
         set_edit_text(self.inchat_edit, "");
         self.highlight_msg_id = None;
         self.unread_below = 0;
+        self.mention_candidates.clear();
+        self.mention_token_range = None;
+        self.mention_selected = 0;
+        self.pending_mentions.clear();
+        self.group_members.clear();
+        self.group_members.shrink_to_fit();
+        if self.gallery_open {
+            self.gallery_items.clear();
+            self.gallery_scroll = 0;
+        }
 
         let restored_draft = self.drafts.get(&jid).cloned().unwrap_or_default();
         self.set_composer_text_silently(&restored_draft);
@@ -694,12 +769,204 @@ impl AppState {
             before_ts: None,
             limit: PAGE_SIZE,
         });
+        if jid.ends_with("@g.us") {
+            self.backend.send(BackendCmd::LoadGroupMembers {
+                chat_jid: jid.clone(),
+            });
+        }
+        if self.gallery_open {
+            self.backend.send(BackendCmd::LoadGallery {
+                chat_jid: jid.clone(),
+                tab: self.gallery_tab,
+            });
+        }
         self.backend.send(BackendCmd::MarkRead { chat_jid: jid });
         self.sync_child_controls();
         // SAFETY: focus composer for instant keyboard typing.
         unsafe {
             SetFocus(self.composer_edit);
         }
+        self.invalidate();
+    }
+
+    /// Lazily queues up to 4 latest undownloaded stickers in the active chat so stickers appear automatically
+    /// while keeping network & RAM strictly bounded.
+    fn queue_visible_stickers(&self) {
+        let mut queued = 0usize;
+        for msg in self.messages.iter().rev() {
+            if msg.deleted || msg.kind != MessageKind::Sticker {
+                continue;
+            }
+            if let Some(media) = &msg.media
+                && media.local_path.as_deref().is_none_or(|p| !p.is_file())
+                && media.has_download_key
+            {
+                self.backend.send(BackendCmd::AutoDownloadSticker {
+                    chat_jid: msg.chat_jid.clone(),
+                    msg_id: msg.id.clone(),
+                });
+                queued += 1;
+                if queued >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn toggle_gallery(&mut self) {
+        if self.active_chat.is_none() || self.show_pairing_screen() {
+            return;
+        }
+        if self.gallery_open {
+            self.close_gallery();
+            return;
+        }
+        self.gallery_open = true;
+        self.gallery_scroll = 0;
+        if let Some(chat_jid) = self.active_chat.clone() {
+            self.backend.send(BackendCmd::LoadGallery {
+                chat_jid,
+                tab: self.gallery_tab,
+            });
+        }
+        self.sync_child_controls();
+        self.invalidate();
+    }
+
+    fn close_gallery(&mut self) {
+        if !self.gallery_open {
+            return;
+        }
+        self.gallery_open = false;
+        self.gallery_scroll = 0;
+        // Release gallery vector immediately so RAM stays minimal when closed.
+        self.gallery_items.clear();
+        self.gallery_items.shrink_to_fit();
+        self.sync_child_controls();
+        self.invalidate();
+    }
+
+    fn update_mention_candidates(&mut self) {
+        let is_group = self
+            .active_chat
+            .as_deref()
+            .is_some_and(|j| j.ends_with("@g.us"));
+        if !is_group || self.edit_target.is_some() || self.group_members.is_empty() {
+            if !self.mention_candidates.is_empty() {
+                self.mention_candidates.clear();
+                self.mention_token_range = None;
+                self.mention_selected = 0;
+                self.invalidate();
+            }
+            return;
+        }
+
+        let wide = read_edit_utf16(self.composer_edit);
+        let mut sel_start: u32 = 0;
+        let mut sel_end: u32 = 0;
+        unsafe {
+            SendMessageW(
+                self.composer_edit,
+                EM_GETSEL,
+                (&mut sel_start as *mut u32) as WPARAM,
+                (&mut sel_end as *mut u32) as LPARAM,
+            );
+        }
+        let caret = (sel_end as usize).min(wide.len());
+        let mut at_pos = None;
+        let mut i = caret;
+        while i > 0 {
+            i -= 1;
+            let u = wide[i];
+            if u == b'@' as u16 {
+                let boundary_ok = i == 0
+                    || matches!(
+                        wide[i - 1],
+                        0x20 | 0x09 | 0x0A | 0x0D | 0x28 | 0x5B | 0x2C
+                    );
+                if boundary_ok && caret.saturating_sub(i + 1) <= 24 {
+                    at_pos = Some(i);
+                }
+                break;
+            }
+            if matches!(u, 0x0A | 0x0D) || caret.saturating_sub(i) > 25 {
+                break;
+            }
+            // Stop searching across whitespace only if query already exceeded a single space
+            if u == 0x20 && caret.saturating_sub(i) > 12 {
+                break;
+            }
+        }
+
+        let Some(start) = at_pos else {
+            if !self.mention_candidates.is_empty() {
+                self.mention_candidates.clear();
+                self.mention_token_range = None;
+                self.mention_selected = 0;
+                self.invalidate();
+            }
+            return;
+        };
+
+        let query = String::from_utf16_lossy(&wide[start + 1..caret]).to_lowercase();
+        let next: Vec<GroupMember> = self
+            .group_members
+            .iter()
+            .filter(|m| {
+                query.is_empty()
+                    || m.display_name.to_lowercase().contains(&query)
+                    || m.user_tag.contains(&query)
+            })
+            .take(6)
+            .cloned()
+            .collect();
+        self.mention_candidates = next;
+        self.mention_token_range = (!self.mention_candidates.is_empty()).then_some((start, caret));
+        if self.mention_selected >= self.mention_candidates.len() {
+            self.mention_selected = 0;
+        }
+        self.invalidate();
+    }
+
+    fn step_mention_selection(&mut self, delta: isize) {
+        if self.mention_candidates.is_empty() {
+            return;
+        }
+        let n = self.mention_candidates.len() as isize;
+        self.mention_selected = (self.mention_selected as isize + delta).rem_euclid(n) as usize;
+        self.invalidate();
+    }
+
+    fn accept_mention(&mut self, idx: usize) {
+        let Some(member) = self.mention_candidates.get(idx).cloned() else {
+            return;
+        };
+        let Some((start, end)) = self.mention_token_range.take() else {
+            return;
+        };
+        let mut wide = read_edit_utf16(self.composer_edit);
+        let safe_start = start.min(wide.len());
+        let safe_end = end.min(wide.len());
+        let insert_str = format!("@{} ", member.display_name);
+        let insert_u16: Vec<u16> = insert_str.encode_utf16().collect();
+        let new_caret = safe_start + insert_u16.len();
+        wide.splice(safe_start..safe_end, insert_u16);
+        let updated = String::from_utf16_lossy(&wide);
+        self.set_composer_text_silently(&updated);
+        unsafe {
+            SendMessageW(
+                self.composer_edit,
+                EM_SETSEL,
+                new_caret as WPARAM,
+                new_caret as LPARAM,
+            );
+            SetFocus(self.composer_edit);
+        }
+        if !self.pending_mentions.iter().any(|m| m.jid == member.jid) {
+            self.pending_mentions.push(member);
+        }
+        self.mention_candidates.clear();
+        self.mention_selected = 0;
         self.invalidate();
     }
 
@@ -922,11 +1189,16 @@ impl AppState {
         self.drafts.remove(&chat_jid);
         self.set_composer_text_silently("");
         self.clear_local_typing();
+        self.mention_candidates.clear();
+        self.mention_token_range = None;
+        self.mention_selected = 0;
         let reply_to = self.reply_to.take();
+        let mentions = std::mem::take(&mut self.pending_mentions);
         self.backend.send(BackendCmd::SendText {
             chat_jid,
             text,
             reply_to,
+            mentions,
         });
         self.invalidate();
     }
@@ -1060,8 +1332,54 @@ impl AppState {
                 self.unread_below = 0;
                 self.invalidate();
             }
-            UiAction::ClickThemeMenu => self.show_theme_menu(),
-            UiAction::ClickToggleTopmost => self.toggle_always_on_top(),
+            UiAction::ClickSettingsMenu => self.show_settings_menu(),
+            UiAction::ClickToggleGallery => self.toggle_gallery(),
+            UiAction::ClickCloseGallery => self.close_gallery(),
+            UiAction::SelectGalleryTab(tab) => {
+                if self.gallery_tab != tab {
+                    self.gallery_tab = tab;
+                    self.gallery_scroll = 0;
+                    if let Some(chat_jid) = self.active_chat.clone() {
+                        self.backend.send(BackendCmd::LoadGallery { chat_jid, tab });
+                    }
+                    self.invalidate();
+                }
+            }
+            UiAction::ActivateGalleryItem(idx) => {
+                if let Some(item) = self.gallery_items.get(idx).cloned() {
+                    if let Some(url) = item.url {
+                        if !dialogs::open_url_safely(self.hwnd, &url) {
+                            self.notice = Some(("Tautan tidak valid atau diblokir.".into(), true));
+                            self.invalidate();
+                        }
+                    } else if let Some(path) = item.local_path
+                        && path.is_file()
+                    {
+                        dialogs::open_attachment_safely(self.hwnd, &path);
+                    } else if let Some(chat_jid) = self.active_chat.clone() {
+                        self.backend.send(BackendCmd::DownloadMedia {
+                            chat_jid,
+                            msg_id: item.msg_id,
+                            open_after: true,
+                        });
+                    }
+                }
+            }
+            UiAction::JumpToGalleryMsg(idx) => {
+                if let Some(msg_id) = self.gallery_items.get(idx).map(|i| i.msg_id.clone()) {
+                    if let Some(pos) = self.messages.iter().position(|m| m.id == msg_id) {
+                        self.jump_to_message_index(pos);
+                    } else {
+                        self.notice = Some((
+                            "Pesan lebih lama — klik 'Muat pesan lebih lama' di atas untuk melompat."
+                                .into(),
+                            false,
+                        ));
+                        self.invalidate();
+                    }
+                }
+            }
+            UiAction::PickMention(idx) => self.accept_mention(idx),
             UiAction::ClickToggleSidebar => {
                 self.sidebar_hidden = !self.sidebar_hidden;
                 self.sync_child_controls();
@@ -1149,6 +1467,14 @@ impl AppState {
     }
 
     fn activate_attachment(&mut self, msg: &ChatMessage, force_open: bool) {
+        if msg.view_once {
+            self.notice = Some((
+                "Media sekali lihat hanya dapat dibuka di HP WhatsApp demi privasi.".into(),
+                false,
+            ));
+            self.invalidate();
+            return;
+        }
         if let Some(media) = &msg.media {
             if let Some(path) = &media.local_path
                 && path.is_file()
@@ -1159,7 +1485,8 @@ impl AppState {
             self.backend.send(BackendCmd::DownloadMedia {
                 chat_jid: msg.chat_jid.clone(),
                 msg_id: msg.id.clone(),
-                open_after: force_open || msg.kind != MessageKind::Image,
+                open_after: force_open
+                    || !matches!(msg.kind, MessageKind::Image | MessageKind::Sticker),
             });
         }
     }
@@ -1177,7 +1504,7 @@ impl AppState {
             if !msg.deleted {
                 append_menu_item(menu, MENU_REPLY, "Balas pesan");
                 append_menu_item(menu, MENU_COPY, "Salin teks");
-                if msg.media.is_some() {
+                if msg.media.is_some() && !msg.view_once {
                     let lbl = if msg
                         .media
                         .as_ref()
@@ -1392,63 +1719,73 @@ impl AppState {
         }
     }
 
-    fn show_theme_menu(&mut self) {
+    fn show_settings_menu(&mut self) {
+        let is_connected = matches!(self.link, LinkState::Connected { .. });
         let choice = unsafe {
             let root = CreatePopupMenu();
             if root.is_null() {
                 return;
             }
-            // Theme mode section
             append_checked_item(
                 root,
-                THEME_AUTO,
-                "Tema: Ikuti Windows (Auto)",
-                self.appearance.theme_mode == ThemeMode::Auto,
+                SETTINGS_TOPMOST,
+                "Always-on-Top (Ctrl+T)",
+                self.always_on_top,
             );
-            append_checked_item(
-                root,
-                THEME_DARK,
-                "Tema: Gelap (Dark)",
-                self.appearance.theme_mode == ThemeMode::Dark,
-            );
-            append_checked_item(
-                root,
-                THEME_LIGHT,
-                "Tema: Terang (Light)",
-                self.appearance.theme_mode == ThemeMode::Light,
-            );
-            append_checked_item(
-                root,
-                THEME_OLED,
-                "Tema: Hitam Pekat (OLED)",
-                self.appearance.theme_mode == ThemeMode::Oled,
-            );
+            append_menu_item(root, SETTINGS_TRAY, "Sembunyikan ke Tray (Ctrl+M)");
             AppendMenuW(root, MF_SEPARATOR, 0, std::ptr::null());
 
-            // Accent color submenu
-            let accent_sub = CreatePopupMenu();
-            if !accent_sub.is_null() {
+            // Tema & Warna submenu
+            let theme_sub = CreatePopupMenu();
+            if !theme_sub.is_null() {
+                append_checked_item(
+                    theme_sub,
+                    THEME_AUTO,
+                    "Tema: Ikuti Windows (Auto)",
+                    self.appearance.theme_mode == ThemeMode::Auto,
+                );
+                append_checked_item(
+                    theme_sub,
+                    THEME_DARK,
+                    "Tema: Gelap (Dark)",
+                    self.appearance.theme_mode == ThemeMode::Dark,
+                );
+                append_checked_item(
+                    theme_sub,
+                    THEME_LIGHT,
+                    "Tema: Terang (Light)",
+                    self.appearance.theme_mode == ThemeMode::Light,
+                );
+                append_checked_item(
+                    theme_sub,
+                    THEME_OLED,
+                    "Tema: Hitam Pekat (OLED)",
+                    self.appearance.theme_mode == ThemeMode::Oled,
+                );
+                AppendMenuW(theme_sub, MF_SEPARATOR, 0, std::ptr::null());
                 for (i, (name, rgb_opt)) in ACCENT_PRESETS.iter().enumerate() {
                     append_checked_item(
-                        accent_sub,
+                        theme_sub,
                         THEME_ACCENT_BASE + i as u32,
                         name,
                         self.appearance.accent_rgb == *rgb_opt,
                     );
                 }
-                AppendMenuW(accent_sub, MF_SEPARATOR, 0, std::ptr::null());
+                AppendMenuW(theme_sub, MF_SEPARATOR, 0, std::ptr::null());
                 let is_custom = self.appearance.accent_rgb.is_some()
                     && !ACCENT_PRESETS
                         .iter()
                         .any(|(_, c)| *c == self.appearance.accent_rgb);
                 append_checked_item(
-                    accent_sub,
+                    theme_sub,
                     THEME_ACCENT_CUSTOM,
                     "Pilih Warna Bebas...",
                     is_custom,
                 );
-                let lbl = to_wide("Warna Aksen & Bubble");
-                AppendMenuW(root, MF_POPUP, accent_sub as usize, lbl.as_ptr());
+                AppendMenuW(theme_sub, MF_SEPARATOR, 0, std::ptr::null());
+                append_menu_item(theme_sub, THEME_RESET_ALL, "Reset Tampilan ke Default");
+                let lbl = to_wide("Tema & Warna");
+                AppendMenuW(root, MF_POPUP, theme_sub as usize, lbl.as_ptr());
             }
 
             // Wallpaper submenu
@@ -1509,7 +1846,11 @@ impl AppState {
             }
 
             AppendMenuW(root, MF_SEPARATOR, 0, std::ptr::null());
-            append_menu_item(root, THEME_RESET_ALL, "Reset Tampilan ke Default");
+            if is_connected {
+                append_menu_item(root, SETTINGS_LOGOUT, "Putuskan Tautan (Keluar)");
+            } else {
+                append_menu_item(root, SETTINGS_RELINK, "Tautkan QR / Nomor HP");
+            }
 
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
@@ -1527,6 +1868,10 @@ impl AppState {
         };
 
         match choice {
+            SETTINGS_TOPMOST => self.toggle_always_on_top(),
+            SETTINGS_TRAY => self.hide_to_tray(),
+            SETTINGS_LOGOUT => self.handle_action(UiAction::ClickLogout),
+            SETTINGS_RELINK => self.handle_action(UiAction::ClickRelink),
             THEME_AUTO => {
                 self.appearance.theme_mode = ThemeMode::Auto;
                 self.save_appearance_and_apply();
@@ -1899,6 +2244,15 @@ unsafe extern "system" fn wnd_proc(
             inchat_match_label: String::new(),
             highlight_msg_id: None,
             unread_below: 0,
+            gallery_open: false,
+            gallery_tab: GalleryTab::Media,
+            gallery_items: Vec::new(),
+            gallery_scroll: 0,
+            group_members: Vec::new(),
+            mention_candidates: Vec::new(),
+            mention_selected: 0,
+            mention_token_range: None,
+            pending_mentions: Vec::new(),
             chats: Vec::new(),
             active_chat: None,
             messages: Vec::new(),
@@ -2005,8 +2359,15 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_APP_HOTKEY_ESCAPE => {
-            if state.inchat_search_open {
+            if !state.mention_candidates.is_empty() {
+                state.mention_candidates.clear();
+                state.mention_token_range = None;
+                state.mention_selected = 0;
+                state.invalidate();
+            } else if state.inchat_search_open {
                 state.toggle_inchat_search();
+            } else if state.gallery_open {
+                state.close_gallery();
             } else if state.new_chat_open {
                 state.toggle_new_chat_bar();
             } else if state.edit_target.is_some() {
@@ -2024,6 +2385,19 @@ unsafe extern "system" fn wnd_proc(
             {
                 state.handle_action(UiAction::ClearSearchHits);
             }
+            0
+        }
+        WM_APP_MENTION_UP => {
+            state.step_mention_selection(-1);
+            0
+        }
+        WM_APP_MENTION_DOWN => {
+            state.step_mention_selection(1);
+            0
+        }
+        WM_APP_MENTION_ACCEPT => {
+            let idx = state.mention_selected;
+            state.accept_mention(idx);
             0
         }
         WM_APP_PASTE => isize::from(state.handle_paste()),
@@ -2120,6 +2494,7 @@ unsafe extern "system" fn wnd_proc(
                 } else {
                     state.clear_local_typing();
                 }
+                state.update_mention_candidates();
             }
             // Repaint child EDIT when emptied so our custom placeholder reappears immediately.
             if code == EN_CHANGE {
@@ -2206,6 +2581,13 @@ unsafe extern "system" fn wnd_proc(
                                 | UiAction::ClickCancelEdit
                                 | UiAction::ClickCancelReply
                                 | UiAction::SelectFilter(_)
+                                | UiAction::SelectGalleryTab(_)
+                                | UiAction::ActivateGalleryItem(_)
+                                | UiAction::JumpToGalleryMsg(_)
+                                | UiAction::PickMention(_)
+                                | UiAction::ClickSettingsMenu
+                                | UiAction::ClickToggleGallery
+                                | UiAction::ClickCloseGallery
                         )
                 });
             let new_hover = if !state.show_pairing_screen()
@@ -2333,6 +2715,11 @@ unsafe extern "system" fn wnd_proc(
                 state.chat_scroll =
                     (state.chat_scroll + change).clamp(0, state.layout.max_chat_scroll);
                 state.invalidate();
+            } else if state.gallery_open && pt_in_rect(pt.x, pt.y, state.layout.gallery_rect) {
+                let change = if delta > 0 { -step } else { step };
+                state.gallery_scroll =
+                    (state.gallery_scroll + change).clamp(0, state.layout.max_gallery_scroll);
+                state.invalidate();
             } else if pt_in_rect(pt.x, pt.y, state.layout.msg_view_rect) {
                 let change = if delta > 0 { step } else { -step };
                 state.msg_scroll =
@@ -2381,6 +2768,12 @@ unsafe extern "system" fn wnd_proc(
                 inchat_match_label: &state.inchat_match_label,
                 highlight_msg_id: state.highlight_msg_id.as_deref(),
                 unread_below: state.unread_below,
+                gallery_open: state.gallery_open,
+                gallery_tab: state.gallery_tab,
+                gallery_items: &state.gallery_items,
+                gallery_scroll: state.gallery_scroll,
+                mention_candidates: &state.mention_candidates,
+                mention_selected: state.mention_selected,
                 chats: &state.chats,
                 active_chat: state.active_chat.as_deref(),
                 messages: &state.messages,
@@ -2587,6 +2980,7 @@ unsafe fn maybe_forward_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> boo
     unsafe { ScreenToClient(parent, &mut pt) };
     if pt_in_rect(pt.x, pt.y, state.layout.chat_list_rect)
         || pt_in_rect(pt.x, pt.y, state.layout.msg_view_rect)
+        || (state.gallery_open && pt_in_rect(pt.x, pt.y, state.layout.gallery_rect))
     {
         unsafe { SendMessageW(parent, WM_MOUSEWHEEL, wparam, lparam) };
         return true;
@@ -2617,8 +3011,8 @@ unsafe extern "system" fn composer_edit_proc(
     if msg == WM_CHAR {
         let ch = wparam as u32;
         let shift = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
-        if (ch == 0x0D && !shift) || ch == 0x1B {
-            return 0; // Suppress Windows beep and unwanted newline on Enter/Esc.
+        if (ch == 0x0D && !shift) || ch == 0x1B || (ch == 0x09 && unsafe { composer_has_mention_popup(hwnd) }) {
+            return 0; // Suppress Windows beep and unwanted newline/tab on Enter/Esc/Mention Tab.
         }
     }
     if msg == WM_KEYDOWN {
@@ -2626,6 +3020,20 @@ unsafe extern "system" fn composer_edit_proc(
         let shift = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
         let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
         let parent = unsafe { GetParent(hwnd) };
+        if unsafe { composer_has_mention_popup(hwnd) } {
+            if vk == VK_UP {
+                unsafe { PostMessageW(parent, WM_APP_MENTION_UP, 0, 0) };
+                return 0;
+            }
+            if vk == VK_DOWN {
+                unsafe { PostMessageW(parent, WM_APP_MENTION_DOWN, 0, 0) };
+                return 0;
+            }
+            if (vk == VK_RETURN && !shift) || vk == VK_TAB {
+                unsafe { PostMessageW(parent, WM_APP_MENTION_ACCEPT, 0, 0) };
+                return 0;
+            }
+        }
         if vk == VK_RETURN && !shift {
             unsafe { PostMessageW(parent, WM_APP_SEND, 0, 0) };
             return 0;
@@ -2774,6 +3182,32 @@ unsafe extern "system" fn phone_edit_proc(
         return 0;
     }
     call_orig_edit(hwnd, msg, wparam, lparam)
+}
+
+unsafe fn composer_has_mention_popup(hwnd: HWND) -> bool {
+    let parent = unsafe { GetParent(hwnd) };
+    let state_ptr = unsafe { GetWindowLongPtrW(parent, GWLP_USERDATA) } as *const AppState;
+    if state_ptr.is_null() {
+        return false;
+    }
+    let state = unsafe { &*state_ptr };
+    !state.mention_candidates.is_empty()
+}
+
+fn read_edit_utf16(hwnd: HWND) -> Vec<u16> {
+    if hwnd.is_null() {
+        return Vec::new();
+    }
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let written = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        buf.truncate(written.max(0) as usize);
+        buf
+    }
 }
 
 fn read_edit_text(hwnd: HWND) -> String {

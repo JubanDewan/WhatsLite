@@ -7,9 +7,11 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{
-    AppearanceConfig, ChatFilter, ChatMessage, ChatSummary, MediaMeta, MessageKind, MessageStatus,
-    Quote, ThemeMode, WallpaperKind,
+    AppearanceConfig, ChatFilter, ChatMessage, ChatSummary, GalleryItem, GalleryTab, GroupMember,
+    MediaMeta, MessageKind, MessageStatus, Quote, ThemeMode, WallpaperKind, format_bytes,
+    jid_user_tag, short_jid,
 };
+use crate::richtext::{SpanKind, parse_whatsapp_text};
 
 pub struct Archive {
     conn: Connection,
@@ -57,15 +59,17 @@ impl Archive {
              );
 
              CREATE TABLE IF NOT EXISTS chats (
-                 jid          TEXT PRIMARY KEY,
-                 name         TEXT NOT NULL,
-                 is_group     INTEGER NOT NULL DEFAULT 0,
-                 last_ts      INTEGER NOT NULL DEFAULT 0,
-                 last_preview TEXT NOT NULL DEFAULT '',
-                 unread       INTEGER NOT NULL DEFAULT 0,
-                 pinned       INTEGER NOT NULL DEFAULT 0,
-                 archived     INTEGER NOT NULL DEFAULT 0,
-                 muted        INTEGER NOT NULL DEFAULT 0
+                 jid             TEXT PRIMARY KEY,
+                 name            TEXT NOT NULL,
+                 is_group        INTEGER NOT NULL DEFAULT 0,
+                 last_ts         INTEGER NOT NULL DEFAULT 0,
+                 last_preview    TEXT NOT NULL DEFAULT '',
+                 unread          INTEGER NOT NULL DEFAULT 0,
+                 pinned          INTEGER NOT NULL DEFAULT 0,
+                 archived        INTEGER NOT NULL DEFAULT 0,
+                 muted           INTEGER NOT NULL DEFAULT 0,
+                 ephemeral_secs  INTEGER NOT NULL DEFAULT 0,
+                 unread_mentions INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS idx_chats_order ON chats(last_ts DESC);
 
@@ -90,9 +94,17 @@ impl Archive {
                  status       INTEGER NOT NULL DEFAULT 1,
                  edited       INTEGER NOT NULL DEFAULT 0,
                  deleted      INTEGER NOT NULL DEFAULT 0,
+                 view_once    INTEGER NOT NULL DEFAULT 0,
+                 mentions_me  INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (chat_jid, id)
              );
              CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_jid, ts DESC);
+
+             CREATE TABLE IF NOT EXISTS group_members (
+                 chat_jid   TEXT NOT NULL,
+                 member_jid TEXT NOT NULL,
+                 PRIMARY KEY (chat_jid, member_jid)
+             );
 
              CREATE TABLE IF NOT EXISTS media_raw (
                  chat_jid TEXT NOT NULL,
@@ -147,8 +159,20 @@ impl Archive {
                 [],
             )?;
         }
+        if !msg_cols.iter().any(|c| c == "view_once") {
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN view_once INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !msg_cols.iter().any(|c| c == "mentions_me") {
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN mentions_me INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
 
-        // Migrate older archives for chat pin, archive, and mute flags.
+        // Migrate older archives for chat pin, archive, mute, ephemeral timer, and mention badge flags.
         let mut chat_cols = Vec::new();
         {
             let mut stmt = conn.prepare("PRAGMA table_info(chats)")?;
@@ -171,6 +195,18 @@ impl Archive {
         if !chat_cols.iter().any(|c| c == "muted") {
             conn.execute(
                 "ALTER TABLE chats ADD COLUMN muted INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !chat_cols.iter().any(|c| c == "ephemeral_secs") {
+            conn.execute(
+                "ALTER TABLE chats ADD COLUMN ephemeral_secs INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !chat_cols.iter().any(|c| c == "unread_mentions") {
+            conn.execute(
+                "ALTER TABLE chats ADD COLUMN unread_mentions INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -226,7 +262,7 @@ impl Archive {
         if let Some(lid_chat) = self
             .conn
             .query_row(
-                "SELECT jid, name, is_group, last_ts, last_preview, unread, pinned, archived, muted FROM chats WHERE jid = ?1",
+                "SELECT jid, name, is_group, last_ts, last_preview, unread, pinned, archived, muted, ephemeral_secs, unread_mentions FROM chats WHERE jid = ?1",
                 params![lid],
                 row_to_chat,
             )
@@ -360,8 +396,8 @@ impl Archive {
 
     pub fn upsert_chat(&self, chat: &ChatSummary) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO chats(jid, name, is_group, last_ts, last_preview, unread, pinned, archived, muted)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO chats(jid, name, is_group, last_ts, last_preview, unread, pinned, archived, muted, ephemeral_secs, unread_mentions)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(jid) DO UPDATE SET
                name = CASE
                    WHEN chats.is_group = 1 AND excluded.name != '' AND excluded.name NOT LIKE '+%' THEN excluded.name
@@ -374,7 +410,9 @@ impl Archive {
                unread = CASE WHEN excluded.unread > chats.unread THEN excluded.unread ELSE chats.unread END,
                pinned = MAX(chats.pinned, excluded.pinned),
                archived = MAX(chats.archived, excluded.archived),
-               muted = MAX(chats.muted, excluded.muted)",
+               muted = MAX(chats.muted, excluded.muted),
+               ephemeral_secs = CASE WHEN excluded.ephemeral_secs > 0 THEN excluded.ephemeral_secs ELSE chats.ephemeral_secs END,
+               unread_mentions = MAX(chats.unread_mentions, excluded.unread_mentions)",
             params![
                 chat.jid,
                 chat.name,
@@ -385,6 +423,8 @@ impl Archive {
                 i32::from(chat.pinned),
                 i32::from(chat.archived),
                 i32::from(chat.muted),
+                chat.ephemeral_secs,
+                chat.unread_mentions,
             ],
         )?;
         Ok(())
@@ -454,6 +494,299 @@ impl Archive {
             .ok()
             .flatten()
             .is_some_and(|v| v != 0)
+    }
+
+    pub fn set_chat_ephemeral(&self, chat_jid: &str, secs: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET ephemeral_secs = ?2 WHERE jid = ?1",
+            params![chat_jid, secs],
+        )?;
+        Ok(())
+    }
+
+    pub fn chat_ephemeral(&self, chat_jid: &str) -> u32 {
+        self.conn
+            .query_row(
+                "SELECT ephemeral_secs FROM chats WHERE jid = ?1",
+                params![chat_jid],
+                |r| r.get::<_, u32>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+    }
+
+    pub fn upsert_group_members(&self, chat_jid: &str, member_jids: &[String]) -> Result<()> {
+        if !chat_jid.ends_with("@g.us") || member_jids.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = self.conn.prepare(
+            "INSERT OR IGNORE INTO group_members(chat_jid, member_jid) VALUES (?1, ?2)",
+        )?;
+        for jid in member_jids {
+            if !jid.is_empty() && jid != chat_jid {
+                stmt.execute(params![chat_jid, jid])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns deduplicated group participants (from synced group metadata + observed senders)
+    /// resolved against the user's phone address book (`saved_name` > `push_name` > phone).
+    pub fn list_group_members(
+        &self,
+        chat_jid: &str,
+        exclude_me_jid: &str,
+    ) -> Result<Vec<GroupMember>> {
+        if !chat_jid.ends_with("@g.us") {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT COALESCE(lm.pn, gm.member_jid) AS canonical_jid,
+                    COALESCE(
+                        NULLIF(c_res.saved_name, ''),
+                        NULLIF(c_raw.saved_name, ''),
+                        NULLIF(c_res.push_name, ''),
+                        NULLIF(c_raw.push_name, ''),
+                        ''
+                    ) AS resolved_name
+             FROM (
+                 SELECT member_jid FROM group_members WHERE chat_jid = ?1
+                 UNION
+                 SELECT sender_jid AS member_jid FROM messages
+                 WHERE chat_jid = ?1 AND from_me = 0 AND sender_jid != '' AND sender_jid != ?1
+             ) gm
+             LEFT JOIN lid_map lm ON lm.lid = gm.member_jid
+             LEFT JOIN contacts c_res ON c_res.jid = lm.pn
+             LEFT JOIN contacts c_raw ON c_raw.jid = gm.member_jid
+             LIMIT 250",
+        )?;
+        let me_tag = jid_user_tag(exclude_me_jid);
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for row in stmt.query_map(params![chat_jid], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (jid, resolved) = row?;
+            if jid.is_empty() || jid == chat_jid {
+                continue;
+            }
+            let tag = jid_user_tag(&jid);
+            if !me_tag.is_empty() && tag == me_tag {
+                continue;
+            }
+            if !seen.insert(jid.clone()) {
+                continue;
+            }
+            let display_name = if !resolved.trim().is_empty() {
+                resolved.trim().to_owned()
+            } else {
+                short_jid(&jid)
+            };
+            out.push(GroupMember {
+                jid,
+                display_name,
+                user_tag: tag,
+            });
+        }
+        out.sort_by(|a, b| {
+            a.display_name
+                .to_lowercase()
+                .cmp(&b.display_name.to_lowercase())
+        });
+        Ok(out)
+    }
+
+    /// Rewrites WhatsApp wire mention tokens (`@628123...` or `@12345lid`) to readable `@NamaKontak`.
+    pub fn resolve_mention_text(
+        &self,
+        body: &str,
+        mentioned_jids: &[String],
+        me_jids: &[&str],
+    ) -> String {
+        if mentioned_jids.is_empty() || !body.contains('@') {
+            return body.to_owned();
+        }
+        let mut out = body.to_owned();
+        for raw_jid in mentioned_jids {
+            let raw_tag = jid_user_tag(raw_jid);
+            if raw_tag.is_empty() {
+                continue;
+            }
+            let canonical = self
+                .resolve_lid(raw_jid)
+                .unwrap_or_else(|| raw_jid.clone());
+            let canon_tag = jid_user_tag(&canonical);
+            let is_me = me_jids.iter().any(|m| {
+                let mt = jid_user_tag(m);
+                !mt.is_empty() && (mt == raw_tag || mt == canon_tag)
+            });
+            let label = if is_me {
+                "Saya".to_owned()
+            } else {
+                self.contact_name(&canonical)
+                    .or_else(|| self.contact_name(raw_jid))
+                    .unwrap_or_else(|| short_jid(&canonical))
+            };
+            // Keep mention single-token friendly by replacing whitespace with underscores only if needed?
+            // Actually WhatsApp shows full name cleanly (`@Budi Santoso`); keep readable display name!
+            let token_raw = format!("@{raw_tag}");
+            let replacement = format!("@{label}");
+            if out.contains(&token_raw) {
+                out = out.replace(&token_raw, &replacement);
+            }
+            if canon_tag != raw_tag {
+                let token_canon = format!("@{canon_tag}");
+                if out.contains(&token_canon) {
+                    out = out.replace(&token_canon, &replacement);
+                }
+            }
+        }
+        out
+    }
+
+    /// Lazy SQLite query backing the per-chat Media / Dokumen / Tautan gallery panel.
+    pub fn list_gallery_items(
+        &self,
+        chat_jid: &str,
+        tab: GalleryTab,
+        limit: usize,
+    ) -> Result<Vec<GalleryItem>> {
+        let cap = limit.clamp(1, 150) as i64;
+        let select_cols = message_select_sql();
+        let mut out = Vec::new();
+        match tab {
+            GalleryTab::Media => {
+                let sql = format!(
+                    "{select_cols}
+                     WHERE m.chat_jid = ?1 AND m.deleted = 0 AND m.view_once = 0 AND m.kind IN (1, 4)
+                     ORDER BY m.ts DESC LIMIT ?2"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                for row in stmt.query_map(params![chat_jid, cap], row_to_message)? {
+                    let m = row?;
+                    let (local_path, thumb_path, has_download_key, size_lbl, fname) =
+                        match &m.media {
+                            Some(mm) => (
+                                mm.local_path.clone(),
+                                mm.thumb_path.clone(),
+                                mm.has_download_key,
+                                mm.size.map(format_bytes).unwrap_or_default(),
+                                mm.file_name.clone(),
+                            ),
+                            None => (None, None, false, String::new(), None),
+                        };
+                    let title = if !m.body.trim().is_empty() {
+                        m.body.lines().next().unwrap_or("").chars().take(48).collect()
+                    } else if let Some(n) = fname {
+                        n
+                    } else {
+                        m.kind.label().to_owned()
+                    };
+                    let subtitle = if size_lbl.is_empty() {
+                        m.kind.label().to_owned()
+                    } else {
+                        format!("{} · {size_lbl}", m.kind.label())
+                    };
+                    out.push(GalleryItem {
+                        msg_id: m.id,
+                        ts: m.ts,
+                        sender_name: m.sender_name,
+                        kind: m.kind,
+                        title,
+                        subtitle,
+                        local_path,
+                        thumb_path,
+                        url: None,
+                        has_download_key,
+                    });
+                }
+            }
+            GalleryTab::Docs => {
+                let sql = format!(
+                    "{select_cols}
+                     WHERE m.chat_jid = ?1 AND m.deleted = 0 AND m.view_once = 0 AND m.kind = 2
+                     ORDER BY m.ts DESC LIMIT ?2"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                for row in stmt.query_map(params![chat_jid, cap], row_to_message)? {
+                    let m = row?;
+                    let (local_path, has_download_key, size_lbl, fname) = match &m.media {
+                        Some(mm) => (
+                            mm.local_path.clone(),
+                            mm.has_download_key,
+                            mm.size.map(format_bytes).unwrap_or_default(),
+                            mm.file_name.clone(),
+                        ),
+                        None => (None, false, String::new(), None),
+                    };
+                    let title = fname
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Dokumen".into());
+                    let subtitle = if size_lbl.is_empty() {
+                        m.sender_name.clone()
+                    } else {
+                        format!("{size_lbl} · {}", m.sender_name)
+                    };
+                    out.push(GalleryItem {
+                        msg_id: m.id,
+                        ts: m.ts,
+                        sender_name: m.sender_name,
+                        kind: m.kind,
+                        title,
+                        subtitle,
+                        local_path,
+                        thumb_path: None,
+                        url: None,
+                        has_download_key,
+                    });
+                }
+            }
+            GalleryTab::Links => {
+                let sql = format!(
+                    "{select_cols}
+                     WHERE m.chat_jid = ?1 AND m.deleted = 0
+                       AND (m.body LIKE '%http://%' OR m.body LIKE '%https://%'
+                            OR m.body LIKE '%HTTP://%' OR m.body LIKE '%HTTPS://%')
+                     ORDER BY m.ts DESC LIMIT ?2"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                for row in stmt.query_map(params![chat_jid, cap], row_to_message)? {
+                    let m = row?;
+                    let rich = parse_whatsapp_text(&m.body);
+                    for span in rich.spans {
+                        if let SpanKind::Link(url) = span.kind {
+                            let host = url
+                                .split("://")
+                                .nth(1)
+                                .and_then(|r| r.split('/').next())
+                                .unwrap_or(&url)
+                                .to_owned();
+                            out.push(GalleryItem {
+                                msg_id: m.id.clone(),
+                                ts: m.ts,
+                                sender_name: m.sender_name.clone(),
+                                kind: MessageKind::Text,
+                                title: host,
+                                subtitle: url.clone(),
+                                local_path: None,
+                                thumb_path: None,
+                                url: Some(url),
+                                has_download_key: false,
+                            });
+                            if out.len() >= cap as usize {
+                                break;
+                            }
+                        }
+                    }
+                    if out.len() >= cap as usize {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn load_appearance(&self) -> AppearanceConfig {
@@ -535,22 +868,32 @@ impl Archive {
             .contact_name(&msg.chat_jid)
             .unwrap_or_else(|| crate::model::short_jid(&msg.chat_jid));
 
+        let mention_inc = i32::from(increment_unread && msg.mentions_me && !msg.from_me);
         self.conn.execute(
-            "INSERT INTO chats(jid, name, is_group, last_ts, last_preview, unread)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO chats(jid, name, is_group, last_ts, last_preview, unread, unread_mentions)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(jid) DO UPDATE SET
                last_ts = MAX(chats.last_ts, excluded.last_ts),
                last_preview = CASE WHEN excluded.last_ts >= chats.last_ts THEN excluded.last_preview ELSE chats.last_preview END,
-               unread = chats.unread + ?6",
+               unread = chats.unread + ?6,
+               unread_mentions = chats.unread_mentions + ?7",
             params![
                 msg.chat_jid,
                 fallback_name,
                 i32::from(is_group),
                 msg.ts,
                 preview,
-                i32::from(increment_unread)
+                i32::from(increment_unread),
+                mention_inc,
             ],
         )?;
+
+        if is_group && !msg.from_me && !msg.sender_jid.is_empty() && msg.sender_jid != msg.chat_jid {
+            let _ = self.conn.execute(
+                "INSERT OR IGNORE INTO group_members(chat_jid, member_jid) VALUES (?1, ?2)",
+                params![msg.chat_jid, msg.sender_jid],
+            );
+        }
 
         let (quote_id, quote_sender, quote_text) = match &msg.quote {
             Some(q) => (
@@ -576,8 +919,8 @@ impl Archive {
                  id, chat_jid, sender_jid, sender_name, from_me, ts, kind, body,
                  quote_id, quote_sender, quote_text, reactions,
                  media_name, media_mime, media_size, media_path, thumb_path,
-                 status, edited, deleted
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                 status, edited, deleted, view_once, mentions_me
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
              ON CONFLICT(chat_jid, id) DO UPDATE SET
                  sender_jid = CASE
                      WHEN messages.sender_jid = messages.chat_jid AND excluded.sender_jid != excluded.chat_jid
@@ -597,7 +940,9 @@ impl Archive {
                  thumb_path = COALESCE(excluded.thumb_path, messages.thumb_path),
                  status = MAX(messages.status, excluded.status),
                  edited = MAX(messages.edited, excluded.edited),
-                 deleted = MAX(messages.deleted, excluded.deleted)",
+                 deleted = MAX(messages.deleted, excluded.deleted),
+                 view_once = MAX(messages.view_once, excluded.view_once),
+                 mentions_me = MAX(messages.mentions_me, excluded.mentions_me)",
             params![
                 msg.id,
                 msg.chat_jid,
@@ -619,6 +964,8 @@ impl Archive {
                 msg.status as u8,
                 i32::from(msg.edited),
                 i32::from(msg.deleted),
+                i32::from(msg.view_once),
+                i32::from(msg.mentions_me),
             ],
         )?;
 
@@ -811,7 +1158,7 @@ impl Archive {
 
     pub fn mark_chat_read(&self, chat_jid: &str) -> Result<()> {
         self.conn.execute(
-            "UPDATE chats SET unread = 0 WHERE jid = ?1",
+            "UPDATE chats SET unread = 0, unread_mentions = 0 WHERE jid = ?1",
             params![chat_jid],
         )?;
         Ok(())
@@ -844,7 +1191,7 @@ impl Archive {
                         ELSE ch.name
                     END AS resolved_name,
                     ch.is_group, ch.last_ts, ch.last_preview, ch.unread,
-                    ch.pinned, ch.archived, ch.muted
+                    ch.pinned, ch.archived, ch.muted, ch.ephemeral_secs, ch.unread_mentions
              FROM chats ch
              LEFT JOIN lid_map lm ON lm.lid = ch.jid
              LEFT JOIN contacts c_res ON c_res.jid = lm.pn
@@ -995,12 +1342,12 @@ impl Archive {
         let now = crate::model::now_unix();
         self.in_transaction(|db| {
             let chats = [
-                ("62811100001@s.whatsapp.net", "Budi Santoso", false, true, false),
-                ("120363000099@g.us", "Tim Produk Ringan 🚀", true, false, false),
-                ("62811100002@s.whatsapp.net", "Siti Rahma", false, false, false),
-                ("62811100003@s.whatsapp.net", "Catatan Pribadi", false, false, true),
+                ("62811100001@s.whatsapp.net", "Budi Santoso", false, true, false, 604_800u32),
+                ("120363000099@g.us", "Tim Produk Ringan 🚀", true, false, false, 86_400u32),
+                ("62811100002@s.whatsapp.net", "Siti Rahma", false, false, false, 0u32),
+                ("62811100003@s.whatsapp.net", "Catatan Pribadi", false, false, true, 0u32),
             ];
-            for (jid, name, is_group, pinned, muted) in chats {
+            for (jid, name, is_group, pinned, muted, ephemeral_secs) in chats {
                 if !is_group {
                     db.upsert_saved_contact(jid, name)?;
                 }
@@ -1014,8 +1361,19 @@ impl Archive {
                     pinned,
                     archived: false,
                     muted,
+                    ephemeral_secs,
+                    unread_mentions: 0,
                 })?;
             }
+            db.upsert_saved_contact("62811100004@s.whatsapp.net", "Andi Pratama")?;
+            db.upsert_group_members(
+                "120363000099@g.us",
+                &[
+                    "62811100001@s.whatsapp.net".into(),
+                    "62811100002@s.whatsapp.net".into(),
+                    "62811100004@s.whatsapp.net".into(),
+                ],
+            )?;
             let samples = [
                 (
                     "demo-1",
@@ -1029,6 +1387,8 @@ impl Archive {
                     None,
                     "👍",
                     None,
+                    false,
+                    false,
                 ),
                 (
                     "demo-2",
@@ -1036,7 +1396,7 @@ impl Archive {
                     "me",
                     "Saya",
                     true,
-                    now - 120,
+                    now - 180,
                     MessageKind::Text,
                     "Betul, pakai *Win32 + Direct2D* native tanpa Electron. Klik kanan pesan ini untuk _Edit_ atau _Hapus_!",
                     Some(Quote {
@@ -1046,6 +1406,8 @@ impl Archive {
                     }),
                     "❤️",
                     None,
+                    false,
+                    false,
                 ),
                 (
                     "demo-3",
@@ -1053,7 +1415,7 @@ impl Archive {
                     "62811100001@s.whatsapp.net",
                     "Budi Santoso",
                     false,
-                    now - 60,
+                    now - 120,
                     MessageKind::Document,
                     "Laporan benchmark performa Q4",
                     None,
@@ -1066,6 +1428,52 @@ impl Archive {
                         thumb_path: None,
                         has_download_key: false,
                     }),
+                    false,
+                    false,
+                ),
+                (
+                    "demo-sticker",
+                    "62811100001@s.whatsapp.net",
+                    "62811100001@s.whatsapp.net",
+                    "Budi Santoso",
+                    false,
+                    now - 80,
+                    MessageKind::Sticker,
+                    "",
+                    None,
+                    "",
+                    Some(MediaMeta {
+                        file_name: Some("stiker-demo.png".into()),
+                        mime: Some("image/png".into()),
+                        size: Some(8_192),
+                        local_path: None,
+                        thumb_path: None,
+                        has_download_key: false,
+                    }),
+                    false,
+                    false,
+                ),
+                (
+                    "demo-vo",
+                    "62811100001@s.whatsapp.net",
+                    "62811100001@s.whatsapp.net",
+                    "Budi Santoso",
+                    false,
+                    now - 45,
+                    MessageKind::Image,
+                    "",
+                    None,
+                    "",
+                    Some(MediaMeta {
+                        file_name: None,
+                        mime: Some("image/jpeg".into()),
+                        size: Some(64_000),
+                        local_path: None,
+                        thumb_path: None,
+                        has_download_key: false,
+                    }),
+                    true,
+                    false,
                 ),
                 (
                     "demo-4",
@@ -1075,10 +1483,12 @@ impl Archive {
                     false,
                     now - 240,
                     MessageKind::Text,
-                    "Coba tekan `Ctrl+V` untuk paste screenshot, atau drag & drop banyak file sekaligus!",
+                    "Halo @Saya! Cek rilis terbaru di https://github.com/JubanDewan/WhatsLite — ketik `@` untuk tag anggota grup!",
                     None,
                     "",
                     None,
+                    false,
+                    true,
                 ),
                 (
                     "demo-5",
@@ -1099,6 +1509,8 @@ impl Archive {
                         thumb_path: None,
                         has_download_key: false,
                     }),
+                    false,
+                    false,
                 ),
                 (
                     "demo-6",
@@ -1112,9 +1524,26 @@ impl Archive {
                     None,
                     "",
                     None,
+                    false,
+                    false,
                 ),
             ];
-            for (id, chat, sender, sname, from_me, ts, kind, body, quote, react, media) in samples {
+            for (
+                id,
+                chat,
+                sender,
+                sname,
+                from_me,
+                ts,
+                kind,
+                body,
+                quote,
+                react,
+                media,
+                view_once,
+                mentions_me,
+            ) in samples
+            {
                 let status = if id == "demo-2" {
                     MessageStatus::Read
                 } else if from_me {
@@ -1138,6 +1567,8 @@ impl Archive {
                         status,
                         edited: false,
                         deleted: false,
+                        view_once,
+                        mentions_me,
                     },
                     None,
                     !from_me && chat == "120363000099@g.us",
@@ -1163,7 +1594,8 @@ fn message_select_sql() -> &'static str {
             m.body, m.quote_id, m.quote_sender, m.quote_text, m.reactions,
             m.media_name, m.media_mime, m.media_size, m.media_path, m.thumb_path,
             m.status, m.edited, m.deleted,
-            EXISTS(SELECT 1 FROM media_raw r WHERE r.chat_jid = m.chat_jid AND r.msg_id = m.id)
+            EXISTS(SELECT 1 FROM media_raw r WHERE r.chat_jid = m.chat_jid AND r.msg_id = m.id),
+            m.view_once, m.mentions_me
      FROM messages m
      LEFT JOIN lid_map lm ON lm.lid = m.sender_jid
      LEFT JOIN contacts c_res ON c_res.jid = lm.pn
@@ -1173,6 +1605,12 @@ fn message_select_sql() -> &'static str {
 fn message_preview(msg: &ChatMessage) -> String {
     if msg.deleted {
         return "Pesan ini telah dihapus".into();
+    }
+    if msg.view_once {
+        return format!("① {} sekali lihat", msg.kind.label());
+    }
+    if msg.kind == MessageKind::Sticker {
+        return "[Stiker]".into();
     }
     let text = if !msg.body.is_empty() {
         msg.body.as_str()
@@ -1207,6 +1645,8 @@ fn row_to_chat(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSummary> {
         pinned: row.get::<_, i32>(6)? != 0,
         archived: row.get::<_, i32>(7)? != 0,
         muted: row.get::<_, i32>(8)? != 0,
+        ephemeral_secs: row.get::<_, u32>(9)?,
+        unread_mentions: row.get::<_, u32>(10)?,
     })
 }
 
@@ -1229,6 +1669,8 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
     let edited: bool = row.get::<_, i32>(18)? != 0;
     let deleted: bool = row.get::<_, i32>(19)? != 0;
     let has_key: bool = row.get::<_, i32>(20)? != 0;
+    let view_once: bool = row.get::<_, i32>(21)? != 0;
+    let mentions_me: bool = row.get::<_, i32>(22)? != 0;
     let media = if !deleted
         && (kind != MessageKind::Text
             || media_name.is_some()
@@ -1263,6 +1705,8 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
         status,
         edited,
         deleted,
+        view_once,
+        mentions_me,
     })
 }
 
@@ -1296,6 +1740,8 @@ mod tests {
                         status: MessageStatus::Sent,
                         edited: false,
                         deleted: false,
+                        view_once: false,
+                        mentions_me: false,
                     },
                     None,
                     i % 2 != 0,
@@ -1346,6 +1792,8 @@ mod tests {
             pinned: false,
             archived: false,
             muted: false,
+            ephemeral_secs: 0,
+            unread_mentions: 0,
         })
         .unwrap();
         db.upsert_saved_contact(pn, "Mas Raka Kantor").unwrap();
@@ -1373,6 +1821,8 @@ mod tests {
                 status: MessageStatus::Sent,
                 edited: false,
                 deleted: false,
+                view_once: false,
+                mentions_me: false,
             },
             None,
             false,
@@ -1394,6 +1844,8 @@ mod tests {
                 status: MessageStatus::Sent,
                 edited: false,
                 deleted: false,
+                view_once: false,
+                mentions_me: false,
             },
             None,
             false,
@@ -1427,6 +1879,8 @@ mod tests {
                     status: MessageStatus::Pending,
                     edited: false,
                     deleted: false,
+                    view_once: false,
+                    mentions_me: false,
                 },
                 None,
                 false,
@@ -1490,6 +1944,8 @@ mod tests {
                 pinned: false,
                 archived: false,
                 muted: false,
+                ephemeral_secs: 0,
+                unread_mentions: 0,
             })
             .unwrap();
         }
@@ -1523,5 +1979,60 @@ mod tests {
         };
         db.save_appearance(&cfg).unwrap();
         assert_eq!(db.load_appearance(), cfg);
+    }
+
+    #[test]
+    fn gallery_ephemeral_view_once_and_group_mentions_work() {
+        let mut db = Archive::open_in_memory().unwrap();
+        db.seed_demo_data().unwrap();
+
+        let chats = db.list_chats("", ChatFilter::All, 20).unwrap();
+        let budi = chats
+            .iter()
+            .find(|c| c.jid == "62811100001@s.whatsapp.net")
+            .unwrap();
+        assert_eq!(budi.ephemeral_secs, 604_800);
+
+        let group = chats
+            .iter()
+            .find(|c| c.jid == "120363000099@g.us")
+            .unwrap();
+        assert_eq!(group.unread_mentions, 1);
+
+        // View-once photo in Budi's chat must NOT leak into the Media gallery!
+        let budi_media = db
+            .list_gallery_items("62811100001@s.whatsapp.net", GalleryTab::Media, 50)
+            .unwrap();
+        assert!(budi_media.is_empty());
+
+        let budi_docs = db
+            .list_gallery_items("62811100001@s.whatsapp.net", GalleryTab::Docs, 50)
+            .unwrap();
+        assert_eq!(budi_docs.len(), 1);
+        assert_eq!(budi_docs[0].title, "benchmark-whatslite.pdf");
+
+        let budi_links = db
+            .list_gallery_items("62811100001@s.whatsapp.net", GalleryTab::Links, 50)
+            .unwrap();
+        assert_eq!(budi_links.len(), 1);
+        assert!(budi_links[0].url.as_deref().unwrap().contains("whatsapp-rust"));
+
+        let members = db
+            .list_group_members("120363000099@g.us", "me@s.whatsapp.net")
+            .unwrap();
+        assert_eq!(members.len(), 3);
+        assert_eq!(members[0].display_name, "Andi Pratama");
+
+        // Opening/reading the group clears unread_mentions badge.
+        db.mark_chat_read("120363000099@g.us").unwrap();
+        let after = db.list_chats("", ChatFilter::All, 20).unwrap();
+        assert_eq!(
+            after
+                .iter()
+                .find(|c| c.jid == "120363000099@g.us")
+                .unwrap()
+                .unread_mentions,
+            0
+        );
     }
 }

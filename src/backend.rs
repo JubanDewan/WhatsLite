@@ -27,6 +27,7 @@ use whatsapp_rust::types::message::MessageInfo;
 use whatsapp_rust::upload::UploadOptions;
 use whatsapp_rust::wacore::download::{DownloadWriter, Downloadable};
 use whatsapp_rust::wacore::history_sync::{HistorySyncStream, MAX_DECOMPRESSED};
+use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore::types::presence::{ChatActivity, ReceiptType};
 use whatsapp_rust::wacore_binary::jid::JidExt;
@@ -34,9 +35,9 @@ use whatsapp_rust::waproto::protobuf::Message as _;
 use whatsapp_rust::RevokeType;
 
 use crate::model::{
-    BackendCmd, ChatFilter, ChatMessage, ChatSummary, LinkState, MAX_DOWNLOAD_BYTES, MediaMeta,
-    MessageKind, MessageStatus, PAGE_SIZE, Quote, TypingActivity, UiEvent, normalize_phone_to_jid,
-    now_unix, short_jid,
+    BackendCmd, ChatFilter, ChatMessage, ChatSummary, GroupMember, LinkState, MAX_DOWNLOAD_BYTES,
+    MediaMeta, MessageKind, MessageStatus, PAGE_SIZE, Quote, TypingActivity, UiEvent, jid_user_tag,
+    normalize_phone_to_jid, now_unix, short_jid,
 };
 use crate::safety;
 use crate::storage::Archive;
@@ -135,8 +136,11 @@ struct Worker {
     bot_handle: Option<BotHandle>,
     bot_gen: u64,
     me_jid: String,
+    me_lid: String,
     me_name: String,
     active_downloads: HashSet<(String, String)>,
+    auto_sticker_inflight: usize,
+    fetched_groups: HashSet<String>,
     connected: bool,
     logged_out: bool,
     contacts_syncing: bool,
@@ -149,6 +153,7 @@ enum InternalMsg {
         chat_jid: String,
         msg_id: String,
         open_after: bool,
+        silent: bool,
         result: Result<PathBuf, String>,
     },
     SentFile {
@@ -177,6 +182,13 @@ enum InternalMsg {
         chat_jid: String,
         subject: String,
     },
+    GroupMetadataLoaded {
+        chat_jid: String,
+        subject: Option<String>,
+        ephemeral_secs: Option<u32>,
+        lids: Vec<(String, String)>,
+        member_jids: Vec<String>,
+    },
     ContactsSynced(bool),
     NeedRelink {
         gen_id: u64,
@@ -196,7 +208,8 @@ struct ParsedHistoryChat {
     pn_jid: Option<String>,
     name: Option<String>,
     unread: u32,
-    messages: Vec<(ChatMessage, Option<Vec<u8>>)>,
+    ephemeral_secs: u32,
+    messages: Vec<(ChatMessage, Option<Vec<u8>>, Vec<String>, bool)>,
 }
 
 impl Worker {
@@ -224,8 +237,11 @@ impl Worker {
             bot_handle: None,
             bot_gen: 0,
             me_jid: String::new(),
+            me_lid: String::new(),
             me_name: String::new(),
             active_downloads: HashSet::new(),
+            auto_sticker_inflight: 0,
+            fetched_groups: HashSet::new(),
             connected: false,
             logged_out: false,
             contacts_syncing: false,
@@ -252,8 +268,16 @@ impl Worker {
                     if let Some(demo_img) = ensure_demo_sample_image(&self.data_dir) {
                         let _ = db.set_media_path("62811100002@s.whatsapp.net", "demo-5", &demo_img);
                     }
+                    if let Some(demo_sticker) = ensure_demo_sample_sticker(&self.data_dir) {
+                        let _ = db.set_media_path(
+                            "62811100001@s.whatsapp.net",
+                            "demo-sticker",
+                            &demo_sticker,
+                        );
+                    }
                 }
                 self.me_jid = db.get_meta("me_jid").ok().flatten().unwrap_or_default();
+                self.me_lid = db.get_meta("me_lid").ok().flatten().unwrap_or_default();
                 self.me_name = db.get_meta("me_name").ok().flatten().unwrap_or_default();
                 let appearance = db.load_appearance();
                 self.archive = Some(db);
@@ -422,12 +446,13 @@ impl Worker {
                 chat_jid,
                 text,
                 reply_to,
+                mentions,
             } => {
                 let text = text.trim().to_owned();
                 if text.is_empty() {
                     return;
                 }
-                self.send_text(chat_jid, text, reply_to).await;
+                self.send_text(chat_jid, text, reply_to, mentions).await;
             }
             BackendCmd::SendFile {
                 chat_jid,
@@ -488,7 +513,80 @@ impl Worker {
                 msg_id,
                 open_after,
             } => {
-                self.download_media(chat_jid, msg_id, open_after);
+                self.download_media(chat_jid, msg_id, open_after, false);
+            }
+            BackendCmd::AutoDownloadSticker { chat_jid, msg_id } => {
+                if self.auto_sticker_inflight < 2 {
+                    self.download_media(chat_jid, msg_id, false, true);
+                }
+            }
+            BackendCmd::LoadGallery { chat_jid, tab } => {
+                if let Some(db) = &self.archive
+                    && let Ok(items) = db.list_gallery_items(&chat_jid, tab, 100)
+                {
+                    self.emit(UiEvent::GalleryLoaded {
+                        chat_jid,
+                        tab,
+                        items,
+                    });
+                }
+            }
+            BackendCmd::LoadGroupMembers { chat_jid } => {
+                if !chat_jid.ends_with("@g.us") {
+                    return;
+                }
+                if let Some(db) = &self.archive
+                    && let Ok(members) = db.list_group_members(&chat_jid, &self.me_jid)
+                {
+                    self.emit(UiEvent::GroupMembersLoaded {
+                        chat_jid: chat_jid.clone(),
+                        members,
+                    });
+                }
+                if !self.demo
+                    && self.connected
+                    && self.fetched_groups.insert(chat_jid.clone())
+                    && let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>())
+                {
+                    let tx = self.internal_tx.clone();
+                    tokio::spawn(async move {
+                        if let Ok(meta) = client.groups().fetch_metadata(&jid).await {
+                            let mut lids = Vec::new();
+                            let mut member_jids = Vec::with_capacity(meta.participants.len());
+                            for part in &meta.participants {
+                                let raw = strip_device_suffix(&part.jid.to_non_ad_string());
+                                let pn = part
+                                    .phone_number
+                                    .as_ref()
+                                    .map(|j| strip_device_suffix(&j.to_non_ad_string()));
+                                let lid = part
+                                    .lid
+                                    .as_ref()
+                                    .map(|j| strip_device_suffix(&j.to_non_ad_string()));
+                                if let (Some(l), Some(p)) = (&lid, &pn) {
+                                    lids.push((l.clone(), p.clone()));
+                                } else if raw.ends_with("@lid")
+                                    && let Some(p) = &pn
+                                {
+                                    lids.push((raw.clone(), p.clone()));
+                                }
+                                let canonical = pn.unwrap_or(raw);
+                                if !canonical.is_empty() {
+                                    member_jids.push(canonical);
+                                }
+                            }
+                            let ephemeral_secs = meta.ephemeral.and_then(|e| e.expiration);
+                            let subject = meta.subject.filter(|s| !s.trim().is_empty());
+                            let _ = tx.send(InternalMsg::GroupMetadataLoaded {
+                                chat_jid,
+                                subject,
+                                ephemeral_secs,
+                                lids,
+                                member_jids,
+                            });
+                        }
+                    });
+                }
             }
             BackendCmd::MarkRead { chat_jid } => {
                 if let Some(db) = &self.archive {
@@ -741,6 +839,9 @@ impl Worker {
                     if let Some(pn) = client.pn() {
                         self.me_jid = pn.to_non_ad_string();
                     }
+                    if let Some(lid) = client.lid() {
+                        self.me_lid = lid.to_non_ad_string();
+                    }
                     let push = client.push_name();
                     if !push.is_empty() {
                         self.me_name = push;
@@ -749,6 +850,12 @@ impl Worker {
                 if let Some(db) = &self.archive {
                     if !self.me_jid.is_empty() {
                         let _ = db.set_meta("me_jid", &self.me_jid);
+                    }
+                    if !self.me_lid.is_empty() {
+                        let _ = db.set_meta("me_lid", &self.me_lid);
+                        if !self.me_jid.is_empty() {
+                            let _ = db.upsert_lid_pair(&self.me_lid, &self.me_jid);
+                        }
                     }
                     if !self.me_name.is_empty() {
                         let _ = db.set_meta("me_name", &self.me_name);
@@ -956,6 +1063,22 @@ impl Worker {
                 }
                 self.emit_chats_current();
             }
+            E::GroupUpdate(upd) => {
+                let chat_jid = self.canonical_jid(&upd.group_jid.to_non_ad_string());
+                if let GroupNotificationAction::Ephemeral { expiration, .. } = &*upd.action {
+                    if let Some(db) = &self.archive {
+                        let _ = db.set_chat_ephemeral(&chat_jid, *expiration);
+                    }
+                    self.emit_chats_current();
+                }
+            }
+            E::DisappearingModeChanged(upd) => {
+                let chat_jid = self.canonical_jid(&upd.from.to_non_ad_string());
+                if let Some(db) = &self.archive {
+                    let _ = db.set_chat_ephemeral(&chat_jid, upd.duration);
+                }
+                self.emit_chats_current();
+            }
             E::HistorySync(lazy) => {
                 let compressed = lazy.compressed_bytes().clone();
                 let thumbs_dir = self.data_dir.join("thumbs");
@@ -1023,10 +1146,14 @@ impl Worker {
                 chat_jid,
                 msg_id,
                 open_after,
+                silent,
                 result,
             } => {
                 self.active_downloads
                     .remove(&(chat_jid.clone(), msg_id.clone()));
+                if silent {
+                    self.auto_sticker_inflight = self.auto_sticker_inflight.saturating_sub(1);
+                }
                 match result {
                     Ok(path) => {
                         if let Some(db) = &self.archive {
@@ -1039,7 +1166,11 @@ impl Worker {
                             open_after,
                         });
                     }
-                    Err(err) => self.emit(UiEvent::Error(format!("Gagal mengunduh lampiran: {err}"))),
+                    Err(err) => {
+                        if !silent {
+                            self.emit(UiEvent::Error(format!("Gagal mengunduh lampiran: {err}")));
+                        }
+                    }
                 }
             }
             InternalMsg::Edited {
@@ -1120,6 +1251,8 @@ impl Worker {
                 ))),
             },
             InternalMsg::HistoryParsed(Ok(parsed)) => {
+                let me_jid = self.me_jid.clone();
+                let me_lid = self.me_lid.clone();
                 if let Some(db) = &mut self.archive {
                     let _ = db.in_transaction(|tx| {
                         for (lid, pn) in &parsed.lids {
@@ -1142,6 +1275,10 @@ impl Worker {
                             let canonical = tx.resolve_lid(jid).unwrap_or_else(|| jid.clone());
                             let _ = tx.upsert_push_name(&canonical, name);
                         }
+                        let me_refs: Vec<&str> = [me_jid.as_str(), me_lid.as_str()]
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect();
                         for chat in &parsed.chats {
                             let chat_jid = tx
                                 .resolve_lid(&chat.jid)
@@ -1161,14 +1298,25 @@ impl Worker {
                                     pinned: false,
                                     archived: false,
                                     muted: false,
+                                    ephemeral_secs: chat.ephemeral_secs,
+                                    unread_mentions: 0,
                                 });
+                            } else if chat.ephemeral_secs > 0 {
+                                let _ = tx.set_chat_ephemeral(&chat_jid, chat.ephemeral_secs);
                             }
-                            for (msg, raw) in &chat.messages {
+                            for (msg, raw, mentioned_jids, mention_all) in &chat.messages {
                                 let mut m = msg.clone();
                                 m.chat_jid = chat_jid.clone();
                                 if let Some(resolved_sender) = tx.resolve_lid(&m.sender_jid) {
                                     m.sender_jid = strip_device_suffix(&resolved_sender);
                                 }
+                                if !mentioned_jids.is_empty() {
+                                    m.body = tx.resolve_mention_text(&m.body, mentioned_jids, &me_refs);
+                                }
+                                m.mentions_me = is_group
+                                    && !m.from_me
+                                    && (*mention_all
+                                        || mentions_target_me(tx, mentioned_jids, &me_refs));
                                 if !m.from_me {
                                     if let Some(contact) = tx.contact_name(&m.sender_jid) {
                                         m.sender_name = contact;
@@ -1196,6 +1344,33 @@ impl Worker {
                     let _ = db.set_chat_name(&chat_jid, &subject);
                 }
                 self.emit_chats("");
+            }
+            InternalMsg::GroupMetadataLoaded {
+                chat_jid,
+                subject,
+                ephemeral_secs,
+                lids,
+                member_jids,
+            } => {
+                if let Some(db) = &self.archive {
+                    for (l, p) in &lids {
+                        let _ = db.upsert_lid_pair(l, p);
+                    }
+                    if let Some(subj) = &subject {
+                        let _ = db.set_chat_name(&chat_jid, subj);
+                    }
+                    if let Some(secs) = ephemeral_secs {
+                        let _ = db.set_chat_ephemeral(&chat_jid, secs);
+                    }
+                    let _ = db.upsert_group_members(&chat_jid, &member_jids);
+                    if let Ok(members) = db.list_group_members(&chat_jid, &self.me_jid) {
+                        self.emit(UiEvent::GroupMembersLoaded {
+                            chat_jid: chat_jid.clone(),
+                            members,
+                        });
+                    }
+                }
+                self.emit_chats_current();
             }
             InternalMsg::ContactsSynced(complete) => {
                 self.contacts_syncing = false;
@@ -1338,8 +1513,16 @@ impl Worker {
             let _ = db.upsert_push_name(&sender_jid, &info.push_name);
         }
 
-        // Protocol updates: remote revoke ("delete for everyone") and remote edit sync.
+        // Protocol updates: disappearing timer, remote revoke, and remote edit sync.
         if let Some(pm) = base.protocol_message.as_option() {
+            if pm.r#type == Some(wa::message::protocol_message::Type::EPHEMERAL_SETTING) {
+                if let Some(secs) = pm.ephemeral_expiration
+                    && let Some(db) = &self.archive
+                {
+                    let _ = db.set_chat_ephemeral(&chat_jid, secs);
+                }
+                return;
+            }
             let target_id = pm
                 .key
                 .as_option()
@@ -1398,11 +1581,35 @@ impl Worker {
 
         let msg_id = info.id.to_string();
         let thumbs_dir = self.data_dir.join("thumbs");
-        let Some((kind, body, quote, media, raw_proto, edited)) =
-            extract_message_fields(base, proto, &msg_id, &thumbs_dir)
-        else {
+        let Some(ext) = extract_message_fields(base, proto, &msg_id, &thumbs_dir) else {
             return;
         };
+
+        if let Some(secs) = ext.ephemeral_secs
+            && let Some(db) = &self.archive
+        {
+            let _ = db.set_chat_ephemeral(&chat_jid, secs);
+        }
+
+        let me_refs: Vec<&str> = [self.me_jid.as_str(), self.me_lid.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        let is_group = chat_jid.ends_with("@g.us");
+        let body = if !ext.mentioned_jids.is_empty()
+            && let Some(db) = &self.archive
+        {
+            db.resolve_mention_text(&ext.body, &ext.mentioned_jids, &me_refs)
+        } else {
+            ext.body
+        };
+        let mentions_me = is_group
+            && !from_me
+            && (ext.mention_all
+                || self
+                    .archive
+                    .as_ref()
+                    .is_some_and(|db| mentions_target_me(db, &ext.mentioned_jids, &me_refs)));
 
         let sender_name = if from_me {
             "Saya".to_owned()
@@ -1423,18 +1630,20 @@ impl Worker {
             sender_name,
             from_me,
             ts: info.timestamp.as_secs(),
-            kind,
+            kind: ext.kind,
             body,
-            quote,
+            quote: ext.quote,
             reactions: String::new(),
-            media,
+            media: ext.media,
             status: MessageStatus::Sent,
-            edited,
+            edited: ext.edited,
             deleted: false,
+            view_once: ext.view_once,
+            mentions_me,
         };
 
         if let Some(db) = &self.archive {
-            let _ = db.upsert_message(&msg, raw_proto.as_deref(), !from_me);
+            let _ = db.upsert_message(&msg, ext.raw_proto.as_deref(), !from_me);
         }
         // Clear typing indicator once a real message arrives from that chat.
         if !from_me {
@@ -1461,7 +1670,13 @@ impl Worker {
         });
     }
 
-    async fn send_text(&mut self, chat_jid: String, text: String, reply_to: Option<Quote>) {
+    async fn send_text(
+        &mut self,
+        chat_jid: String,
+        text: String,
+        reply_to: Option<Quote>,
+        mentions: Vec<GroupMember>,
+    ) {
         if self.demo {
             let msg = ChatMessage {
                 id: format!("local-{}", now_unix()),
@@ -1478,6 +1693,8 @@ impl Worker {
                 status: MessageStatus::Delivered,
                 edited: false,
                 deleted: false,
+                view_once: false,
+                mentions_me: false,
             };
             if let Some(db) = &self.archive {
                 let _ = db.upsert_message(&msg, None, false);
@@ -1504,15 +1721,40 @@ impl Worker {
             return;
         };
 
-        let context = reply_to.as_ref().map(|q| {
+        // Build WhatsApp wire text replacing picked `@NamaAnggota` with `@<user_tag>` + `mentioned_jid`.
+        let mut wire_text = text.clone();
+        let mut mentioned_jids = Vec::new();
+        for m in &mentions {
+            let display_tok = format!("@{}", m.display_name);
+            if !m.user_tag.is_empty() && wire_text.contains(&display_tok) {
+                wire_text = wire_text.replace(&display_tok, &format!("@{}", m.user_tag));
+                if !mentioned_jids.contains(&m.jid) {
+                    mentioned_jids.push(m.jid.clone());
+                }
+            }
+        }
+        let ephemeral = self
+            .archive
+            .as_ref()
+            .map(|db| db.chat_ephemeral(&chat_jid))
+            .unwrap_or(0);
+
+        let needs_ctx = reply_to.is_some() || !mentioned_jids.is_empty() || ephemeral > 0;
+        let wa_msg = if needs_ctx {
             let mut ctx = wa::ContextInfo::default();
-            ctx.stanza_id = Some(q.id.clone());
-            ctx.quoted_message = MessageField::some(wa::Message::text(q.preview.clone()));
-            ctx
-        });
-        let wa_msg = match context {
-            Some(ctx) => wa::Message::text_with_context(text.clone(), ctx),
-            None => wa::Message::text(text.clone()),
+            if let Some(q) = &reply_to {
+                ctx.stanza_id = Some(q.id.clone());
+                ctx.quoted_message = MessageField::some(wa::Message::text(q.preview.clone()));
+            }
+            if !mentioned_jids.is_empty() {
+                ctx.mentioned_jid = mentioned_jids;
+            }
+            if ephemeral > 0 {
+                ctx.expiration = Some(ephemeral);
+            }
+            wa::Message::text_with_context(wire_text, ctx)
+        } else {
+            wa::Message::text(wire_text)
         };
 
         let msg_id = client.generate_message_id().into_string();
@@ -1531,6 +1773,8 @@ impl Worker {
             status: MessageStatus::Pending,
             edited: false,
             deleted: false,
+            view_once: false,
+            mentions_me: false,
         };
         if let Some(db) = &self.archive {
             let _ = db.upsert_message(&row, None, false);
@@ -1617,6 +1861,8 @@ impl Worker {
                 status: MessageStatus::Delivered,
                 edited: false,
                 deleted: false,
+                view_once: false,
+                mentions_me: false,
             };
             let _ = self.internal_tx.send(InternalMsg::SentFile {
                 chat_jid,
@@ -1698,6 +1944,8 @@ impl Worker {
                     status: MessageStatus::Sent,
                     edited: false,
                     deleted: false,
+                    view_once: false,
+                    mentions_me: false,
                 })
             }
             .await;
@@ -1860,22 +2108,32 @@ impl Worker {
         });
     }
 
-    fn download_media(&mut self, chat_jid: String, msg_id: String, open_after: bool) {
+    fn download_media(
+        &mut self,
+        chat_jid: String,
+        msg_id: String,
+        open_after: bool,
+        silent: bool,
+    ) {
         if !self.active_downloads.insert((chat_jid.clone(), msg_id.clone())) {
             return;
         }
         if self.demo {
             self.active_downloads.remove(&(chat_jid, msg_id));
-            self.emit(UiEvent::StatusNotice(
-                "Mode demo: unduh media aktif setelah menautkan akun WhatsApp.".into(),
-            ));
+            if !silent {
+                self.emit(UiEvent::StatusNotice(
+                    "Mode demo: unduh media aktif setelah menautkan akun WhatsApp.".into(),
+                ));
+            }
             return;
         }
         let Some(client) = self.client.clone() else {
             self.active_downloads.remove(&(chat_jid, msg_id));
-            self.emit(UiEvent::Error(
-                "Hubungkan ke WhatsApp untuk mengunduh lampiran.".into(),
-            ));
+            if !silent {
+                self.emit(UiEvent::Error(
+                    "Hubungkan ke WhatsApp untuk mengunduh lampiran.".into(),
+                ));
+            }
             return;
         };
         let raw = self
@@ -1884,59 +2142,104 @@ impl Worker {
             .and_then(|db| db.get_media_proto(&chat_jid, &msg_id).ok().flatten());
         let Some(proto) = raw.and_then(|b| wa::Message::decode_from_slice(&b).ok()) else {
             self.active_downloads.remove(&(chat_jid, msg_id));
-            self.emit(UiEvent::Error(
-                "Kunci unduhan lampiran tidak tersedia di arsip lokal.".into(),
-            ));
+            if !silent {
+                self.emit(UiEvent::Error(
+                    "Kunci unduhan lampiran tidak tersedia di arsip lokal.".into(),
+                ));
+            }
             return;
         };
+        if proto.is_view_once() {
+            self.active_downloads.remove(&(chat_jid, msg_id));
+            if !silent {
+                self.emit(UiEvent::StatusNotice(
+                    "Media sekali lihat hanya dapat dibuka di HP WhatsApp.".into(),
+                ));
+            }
+            return;
+        }
         let base = proto.get_base_message();
-        let (downloadable, mime, raw_name): (Box<dyn Downloadable>, String, Option<String>) =
-            if let Some(img) = base.image_message.as_option() {
-                (
-                    Box::new(img.clone()),
-                    img.mimetype.clone().unwrap_or_default(),
-                    None,
-                )
-            } else if let Some(doc) = base.document_message.as_option() {
-                (
-                    Box::new(doc.clone()),
-                    doc.mimetype.clone().unwrap_or_default(),
-                    doc.file_name.clone(),
-                )
-            } else if let Some(aud) = base.audio_message.as_option() {
-                (
-                    Box::new(aud.clone()),
-                    aud.mimetype.clone().unwrap_or_default(),
-                    None,
-                )
-            } else if let Some(vid) = base.video_message.as_option() {
-                (
-                    Box::new(vid.clone()),
-                    vid.mimetype.clone().unwrap_or_default(),
-                    None,
-                )
-            } else {
-                self.active_downloads.remove(&(chat_jid, msg_id));
+        let (downloadable, mime, raw_name, is_sticker): (
+            Box<dyn Downloadable>,
+            String,
+            Option<String>,
+            bool,
+        ) = if let Some(img) = base.image_message.as_option() {
+            (
+                Box::new(img.clone()),
+                img.mimetype.clone().unwrap_or_default(),
+                None,
+                false,
+            )
+        } else if let Some(doc) = base.document_message.as_option() {
+            (
+                Box::new(doc.clone()),
+                doc.mimetype.clone().unwrap_or_default(),
+                doc.file_name.clone(),
+                false,
+            )
+        } else if let Some(aud) = base.audio_message.as_option() {
+            (
+                Box::new(aud.clone()),
+                aud.mimetype.clone().unwrap_or_default(),
+                None,
+                false,
+            )
+        } else if let Some(vid) = base.video_message.as_option() {
+            (
+                Box::new(vid.clone()),
+                vid.mimetype.clone().unwrap_or_default(),
+                None,
+                false,
+            )
+        } else if let Some(st) = base.sticker_message.as_option() {
+            (
+                Box::new(st.clone()),
+                st.mimetype
+                    .clone()
+                    .unwrap_or_else(|| "image/webp".to_owned()),
+                None,
+                true,
+            )
+        } else {
+            self.active_downloads.remove(&(chat_jid, msg_id));
+            if !silent {
                 self.emit(UiEvent::Error(
                     "Pesan ini tidak memiliki lampiran yang dapat diunduh.".into(),
                 ));
-                return;
-            };
+            }
+            return;
+        };
 
         let ext = safety::ext_for_mime(&mime);
+        let prefix = if is_sticker { "sticker" } else { "media" };
         let safe_name = safety::sanitize_filename(
             raw_name.as_deref().unwrap_or(""),
-            &format!("media-{}", &msg_id.chars().take(12).collect::<String>()),
+            &format!("{prefix}-{}", &msg_id.chars().take(12).collect::<String>()),
             ext,
         );
-        let downloads_dir = self.data_dir.join("downloads");
+        let downloads_dir = self
+            .data_dir
+            .join(if is_sticker { "stickers" } else { "downloads" });
         let target = downloads_dir.join(safe_name);
+        let byte_limit = if is_sticker {
+            2 * 1024 * 1024
+        } else {
+            MAX_DOWNLOAD_BYTES
+        };
+        if silent {
+            self.auto_sticker_inflight += 1;
+        } else {
+            self.emit(UiEvent::StatusNotice("Mengunduh lampiran...".into()));
+        }
         let tx = self.internal_tx.clone();
-        self.emit(UiEvent::StatusNotice("Mengunduh lampiran...".into()));
 
         tokio::spawn(async move {
             let result = async {
                 std::fs::create_dir_all(&downloads_dir).map_err(|e| e.to_string())?;
+                if target.is_file() {
+                    return Ok(target);
+                }
                 let temp_path = target.with_extension("part");
                 let file = std::fs::OpenOptions::new()
                     .create(true)
@@ -1947,7 +2250,7 @@ impl Worker {
                     .map_err(|e| e.to_string())?;
                 let writer = BoundedWriter {
                     inner: file,
-                    limit: MAX_DOWNLOAD_BYTES,
+                    limit: byte_limit,
                 };
                 match client
                     .download_to_writer(downloadable.as_ref(), writer, Default::default())
@@ -1969,6 +2272,7 @@ impl Worker {
                 chat_jid,
                 msg_id,
                 open_after,
+                silent,
                 result,
             });
         });
@@ -2109,20 +2413,65 @@ fn save_embedded_thumb(thumbs_dir: &Path, msg_id: &str, bytes: &[u8]) -> Option<
     Some(path)
 }
 
-#[allow(clippy::type_complexity)]
+struct ExtractedMessage {
+    kind: MessageKind,
+    body: String,
+    quote: Option<Quote>,
+    media: Option<MediaMeta>,
+    raw_proto: Option<Vec<u8>>,
+    edited: bool,
+    view_once: bool,
+    mentioned_jids: Vec<String>,
+    mention_all: bool,
+    ephemeral_secs: Option<u32>,
+}
+
+fn context_mentions(ctx: Option<&wa::ContextInfo>) -> (Vec<String>, bool) {
+    let Some(c) = ctx else {
+        return (Vec::new(), false);
+    };
+    let jids = c
+        .mentioned_jid
+        .iter()
+        .map(|j| strip_device_suffix(j))
+        .collect();
+    let all = c.non_jid_mentions.is_some_and(|bits| bits & 1 != 0);
+    (jids, all)
+}
+
+fn mentions_target_me(db: &Archive, mentioned_jids: &[String], me_jids: &[&str]) -> bool {
+    if me_jids.is_empty() || mentioned_jids.is_empty() {
+        return false;
+    }
+    let me_tags: Vec<String> = me_jids
+        .iter()
+        .map(|j| jid_user_tag(j))
+        .filter(|t| !t.is_empty())
+        .collect();
+    for raw in mentioned_jids {
+        let raw_tag = jid_user_tag(raw);
+        if me_tags.iter().any(|mt| mt == &raw_tag) {
+            return true;
+        }
+        if let Some(resolved) = db.resolve_lid(raw) {
+            let res_tag = jid_user_tag(&resolved);
+            if me_tags.iter().any(|mt| mt == &res_tag) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn extract_message_fields(
     base: &wa::Message,
     full_proto: &wa::Message,
     msg_id: &str,
     thumbs_dir: &Path,
-) -> Option<(
-    MessageKind,
-    String,
-    Option<Quote>,
-    Option<MediaMeta>,
-    Option<Vec<u8>>,
-    bool,
-)> {
+) -> Option<ExtractedMessage> {
+    let view_once = full_proto.is_view_once();
+    let ephemeral_secs = full_proto.get_ephemeral_expiration();
+
     // Handle history-stored FutureProof editedMessage wrapper seamlessly.
     let (effective, edited) = if let Some(inner) = full_proto
         .edited_message
@@ -2141,39 +2490,94 @@ fn extract_message_fields(
     };
 
     if let Some(text) = effective.text_content() {
-        let quote = effective
+        let ctx = effective
             .extended_text_message
             .as_option()
-            .and_then(|ext| ext.context_info.as_option())
-            .and_then(extract_quote);
-        return Some((MessageKind::Text, text.to_owned(), quote, None, None, edited));
+            .and_then(|ext| ext.context_info.as_option());
+        let quote = ctx.and_then(extract_quote);
+        let (mentioned_jids, mention_all) = context_mentions(ctx);
+        return Some(ExtractedMessage {
+            kind: MessageKind::Text,
+            body: text.to_owned(),
+            quote,
+            media: None,
+            raw_proto: None,
+            edited,
+            view_once,
+            mentioned_jids,
+            mention_all,
+            ephemeral_secs,
+        });
     }
     if let Some(img) = effective.image_message.as_option() {
-        let quote = img.context_info.as_option().and_then(extract_quote);
-        let caption = img.caption.clone().unwrap_or_default();
-        let thumb_path = img
-            .jpeg_thumbnail
-            .as_deref()
-            .and_then(|b| save_embedded_thumb(thumbs_dir, msg_id, b));
+        let ctx = img.context_info.as_option();
+        let quote = ctx.and_then(extract_quote);
+        let (mentioned_jids, mention_all) = context_mentions(ctx);
+        let caption = if view_once {
+            String::new()
+        } else {
+            img.caption.clone().unwrap_or_default()
+        };
+        let thumb_path = if view_once {
+            None
+        } else {
+            img.jpeg_thumbnail
+                .as_deref()
+                .and_then(|b| save_embedded_thumb(thumbs_dir, msg_id, b))
+        };
         let meta = MediaMeta {
             file_name: None,
             mime: img.mimetype.clone(),
             size: img.file_length,
             local_path: None,
             thumb_path,
+            has_download_key: !view_once,
+        };
+        return Some(ExtractedMessage {
+            kind: MessageKind::Image,
+            body: caption,
+            quote,
+            media: Some(meta),
+            raw_proto: (!view_once).then(|| full_proto.encode_to_vec()),
+            edited,
+            view_once,
+            mentioned_jids,
+            mention_all,
+            ephemeral_secs,
+        });
+    }
+    if let Some(st) = effective.sticker_message.as_option() {
+        let ctx = st.context_info.as_option();
+        let quote = ctx.and_then(extract_quote);
+        let (mentioned_jids, mention_all) = context_mentions(ctx);
+        let meta = MediaMeta {
+            file_name: None,
+            mime: st
+                .mimetype
+                .clone()
+                .or_else(|| Some("image/webp".to_owned())),
+            size: st.file_length,
+            local_path: None,
+            thumb_path: None,
             has_download_key: true,
         };
-        return Some((
-            MessageKind::Image,
-            caption,
+        return Some(ExtractedMessage {
+            kind: MessageKind::Sticker,
+            body: String::new(),
             quote,
-            Some(meta),
-            Some(full_proto.encode_to_vec()),
+            media: Some(meta),
+            raw_proto: Some(full_proto.encode_to_vec()),
             edited,
-        ));
+            view_once: false,
+            mentioned_jids,
+            mention_all,
+            ephemeral_secs,
+        });
     }
     if let Some(doc) = effective.document_message.as_option() {
-        let quote = doc.context_info.as_option().and_then(extract_quote);
+        let ctx = doc.context_info.as_option();
+        let quote = ctx.and_then(extract_quote);
+        let (mentioned_jids, mention_all) = context_mentions(ctx);
         let caption = doc.caption.clone().unwrap_or_default();
         let meta = MediaMeta {
             file_name: doc.file_name.clone().or_else(|| doc.title.clone()),
@@ -2183,57 +2587,80 @@ fn extract_message_fields(
             thumb_path: None,
             has_download_key: true,
         };
-        return Some((
-            MessageKind::Document,
-            caption,
+        return Some(ExtractedMessage {
+            kind: MessageKind::Document,
+            body: caption,
             quote,
-            Some(meta),
-            Some(full_proto.encode_to_vec()),
+            media: Some(meta),
+            raw_proto: Some(full_proto.encode_to_vec()),
             edited,
-        ));
+            view_once: false,
+            mentioned_jids,
+            mention_all,
+            ephemeral_secs,
+        });
     }
     if let Some(aud) = effective.audio_message.as_option() {
-        let quote = aud.context_info.as_option().and_then(extract_quote);
+        let ctx = aud.context_info.as_option();
+        let quote = ctx.and_then(extract_quote);
+        let (mentioned_jids, mention_all) = context_mentions(ctx);
         let meta = MediaMeta {
             file_name: Some("pesan-suara.ogg".into()),
             mime: aud.mimetype.clone(),
             size: aud.file_length,
             local_path: None,
             thumb_path: None,
-            has_download_key: true,
+            has_download_key: !view_once,
         };
-        return Some((
-            MessageKind::Audio,
-            String::new(),
+        return Some(ExtractedMessage {
+            kind: MessageKind::Audio,
+            body: String::new(),
             quote,
-            Some(meta),
-            Some(full_proto.encode_to_vec()),
+            media: Some(meta),
+            raw_proto: (!view_once).then(|| full_proto.encode_to_vec()),
             edited,
-        ));
+            view_once,
+            mentioned_jids,
+            mention_all,
+            ephemeral_secs,
+        });
     }
     if let Some(vid) = effective.video_message.as_option() {
-        let quote = vid.context_info.as_option().and_then(extract_quote);
-        let caption = vid.caption.clone().unwrap_or_default();
-        let thumb_path = vid
-            .jpeg_thumbnail
-            .as_deref()
-            .and_then(|b| save_embedded_thumb(thumbs_dir, msg_id, b));
+        let ctx = vid.context_info.as_option();
+        let quote = ctx.and_then(extract_quote);
+        let (mentioned_jids, mention_all) = context_mentions(ctx);
+        let caption = if view_once {
+            String::new()
+        } else {
+            vid.caption.clone().unwrap_or_default()
+        };
+        let thumb_path = if view_once {
+            None
+        } else {
+            vid.jpeg_thumbnail
+                .as_deref()
+                .and_then(|b| save_embedded_thumb(thumbs_dir, msg_id, b))
+        };
         let meta = MediaMeta {
             file_name: None,
             mime: vid.mimetype.clone(),
             size: vid.file_length,
             local_path: None,
             thumb_path,
-            has_download_key: true,
+            has_download_key: !view_once,
         };
-        return Some((
-            MessageKind::Video,
-            caption,
+        return Some(ExtractedMessage {
+            kind: MessageKind::Video,
+            body: caption,
             quote,
-            Some(meta),
-            Some(full_proto.encode_to_vec()),
+            media: Some(meta),
+            raw_proto: (!view_once).then(|| full_proto.encode_to_vec()),
             edited,
-        ));
+            view_once,
+            mentioned_jids,
+            mention_all,
+            ephemeral_secs,
+        });
     }
     None
 }
@@ -2262,6 +2689,7 @@ fn parse_history_chunk(compressed: &[u8], thumbs_dir: &Path) -> Result<ParsedHis
             .or_else(|| conv.display_name.clone())
             .filter(|s| !s.trim().is_empty());
         let unread = conv.unread_count.unwrap_or(0);
+        let ephemeral_secs = conv.ephemeral_expiration.unwrap_or(0);
         let mut messages = Vec::new();
         for entry in &conv.messages {
             let Some(info) = entry.message.as_option() else {
@@ -2277,9 +2705,7 @@ fn parse_history_chunk(compressed: &[u8], thumbs_dir: &Path) -> Result<ParsedHis
                 continue;
             };
             let base = proto.get_base_message();
-            let Some((kind, body, quote, media, raw_proto, edited)) =
-                extract_message_fields(base, proto, id, thumbs_dir)
-            else {
+            let Some(ext) = extract_message_fields(base, proto, id, thumbs_dir) else {
                 continue;
             };
             let from_me = key.from_me.unwrap_or(false);
@@ -2316,16 +2742,20 @@ fn parse_history_chunk(compressed: &[u8], thumbs_dir: &Path) -> Result<ParsedHis
                     sender_name,
                     from_me,
                     ts,
-                    kind,
-                    body,
-                    quote,
+                    kind: ext.kind,
+                    body: ext.body,
+                    quote: ext.quote,
                     reactions: String::new(),
-                    media,
+                    media: ext.media,
                     status: hist_status,
-                    edited,
+                    edited: ext.edited,
                     deleted: false,
+                    view_once: ext.view_once,
+                    mentions_me: false,
                 },
-                raw_proto,
+                ext.raw_proto,
+                ext.mentioned_jids,
+                ext.mention_all,
             ));
         }
         chats.push(ParsedHistoryChat {
@@ -2334,6 +2764,7 @@ fn parse_history_chunk(compressed: &[u8], thumbs_dir: &Path) -> Result<ParsedHis
             pn_jid,
             name,
             unread,
+            ephemeral_secs,
             messages,
         });
     }
@@ -2416,6 +2847,65 @@ fn ensure_demo_sample_image(data_dir: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Creates a tiny (128x128) transparent `.webp` sticker badge for `--demo` mode,
+/// exercising the exact pure-Rust WebP sticker decoder used for live WhatsApp stickers.
+fn ensure_demo_sample_sticker(data_dir: &Path) -> Option<PathBuf> {
+    let path = data_dir.join("demo-sticker.webp");
+    if path.is_file() {
+        return Some(path);
+    }
+    std::fs::create_dir_all(data_dir).ok()?;
+    let (w, h) = (128u32, 128u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    let cx = 64.0f32;
+    let cy = 62.0f32;
+    for y in 0..h {
+        let py = y as f32 + 0.5;
+        for x in 0..w {
+            let px = x as f32 + 0.5;
+            let dx = px - cx;
+            let dy = py - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            // Speech-bubble sticker silhouette with crisp white border + smiling mascot
+            let in_tail = px > 14.0
+                && px < 44.0
+                && py > 84.0
+                && py < 114.0
+                && (py - px) > 50.0
+                && (px + py) < 142.0;
+            let in_outer = dist <= 56.0 || in_tail;
+            let in_inner = dist <= 49.0;
+            let left_eye = ((px - 46.0).powi(2) + (py - 50.0).powi(2)).sqrt() <= 6.2;
+            let right_eye = ((px - 82.0).powi(2) + (py - 50.0).powi(2)).sqrt() <= 6.2;
+            let smile_r = ((px - 64.0).powi(2) + (py - 58.0).powi(2)).sqrt();
+            let in_smile = py > 64.0 && smile_r >= 17.5 && smile_r <= 24.5;
+            let (r, g, b, a) = if left_eye || right_eye || in_smile {
+                (255u8, 255u8, 255u8, 255u8)
+            } else if in_inner {
+                let t = (py / 128.0).clamp(0.0, 1.0);
+                (
+                    (12.0 * (1.0 - t)) as u8,
+                    (195.0 - 42.0 * t) as u8,
+                    (148.0 - 30.0 * t) as u8,
+                    255u8,
+                )
+            } else if in_outer {
+                (245u8, 248u8, 250u8, 255u8)
+            } else {
+                (0u8, 0u8, 0u8, 0u8)
+            };
+            rgba.push(r);
+            rgba.push(g);
+            rgba.push(b);
+            rgba.push(a);
+        }
+    }
+    let mut file = std::fs::File::create(&path).ok()?;
+    let enc = image_webp::WebPEncoder::new(&mut file);
+    enc.encode(&rgba, w, h, image_webp::ColorType::Rgba8).ok()?;
+    Some(path)
+}
+
 fn is_number_only(s: &str) -> bool {
     let trimmed = s.trim();
     !trimmed.is_empty()
@@ -2470,6 +2960,7 @@ mod tests {
             chat_jid: "62811100001@s.whatsapp.net".into(),
             text: "Tes kirim pesan ringan".into(),
             reply_to: None,
+            mentions: Vec::new(),
         });
         std::thread::sleep(Duration::from_millis(200));
         let after = handle.drain_events();

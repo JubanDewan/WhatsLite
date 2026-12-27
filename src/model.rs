@@ -27,6 +27,7 @@ pub enum MessageKind {
     Audio = 3,
     Video = 4,
     Other = 5,
+    Sticker = 6,
 }
 
 impl MessageKind {
@@ -37,6 +38,7 @@ impl MessageKind {
             2 => Self::Document,
             3 => Self::Audio,
             4 => Self::Video,
+            6 => Self::Sticker,
             _ => Self::Other,
         }
     }
@@ -48,6 +50,7 @@ impl MessageKind {
             Self::Document => "Dokumen",
             Self::Audio => "Audio",
             Self::Video => "Video",
+            Self::Sticker => "Stiker",
             Self::Other => "Pesan",
         }
     }
@@ -204,6 +207,36 @@ impl Default for AppearanceConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GalleryTab {
+    #[default]
+    Media,
+    Docs,
+    Links,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GalleryItem {
+    pub msg_id: String,
+    pub ts: i64,
+    pub sender_name: String,
+    pub kind: MessageKind,
+    pub title: String,
+    pub subtitle: String,
+    pub local_path: Option<PathBuf>,
+    pub thumb_path: Option<PathBuf>,
+    pub url: Option<String>,
+    pub has_download_key: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupMember {
+    pub jid: String,
+    pub display_name: String,
+    /// User/phone segment before `@` used for WhatsApp wire `@mentions`.
+    pub user_tag: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatSummary {
     pub jid: String,
@@ -215,6 +248,10 @@ pub struct ChatSummary {
     pub pinned: bool,
     pub archived: bool,
     pub muted: bool,
+    /// Disappearing-message timer in seconds (`0` = off, `86400` = 24 jam, `604800` = 7 hari, `7776000` = 90 hari).
+    pub ephemeral_secs: u32,
+    /// Unread incoming group messages that mentioned us (`@` badge in sidebar).
+    pub unread_mentions: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,6 +270,8 @@ pub struct ChatMessage {
     pub status: MessageStatus,
     pub edited: bool,
     pub deleted: bool,
+    pub view_once: bool,
+    pub mentions_me: bool,
 }
 
 /// Commands sent from the UI thread to the single-threaded Tokio backend.
@@ -254,6 +293,7 @@ pub enum BackendCmd {
         chat_jid: String,
         text: String,
         reply_to: Option<Quote>,
+        mentions: Vec<GroupMember>,
     },
     SendFile {
         chat_jid: String,
@@ -291,6 +331,17 @@ pub enum BackendCmd {
         chat_jid: String,
         msg_id: String,
         open_after: bool,
+    },
+    AutoDownloadSticker {
+        chat_jid: String,
+        msg_id: String,
+    },
+    LoadGallery {
+        chat_jid: String,
+        tab: GalleryTab,
+    },
+    LoadGroupMembers {
+        chat_jid: String,
     },
     MarkRead {
         chat_jid: String,
@@ -378,6 +429,15 @@ pub enum UiEvent {
         activity: TypingActivity,
     },
     ContactsUpdated,
+    GalleryLoaded {
+        chat_jid: String,
+        tab: GalleryTab,
+        items: Vec<GalleryItem>,
+    },
+    GroupMembersLoaded {
+        chat_jid: String,
+        members: Vec<GroupMember>,
+    },
     AppearanceLoaded(AppearanceConfig),
     OpenChatRequested(String),
     StatusNotice(String),
@@ -557,6 +617,29 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Formats a WhatsApp disappearing-message timer duration concisely in Indonesian.
+pub fn format_ephemeral_duration(secs: u32) -> String {
+    if secs == 0 {
+        return String::new();
+    }
+    if secs == 86_400 {
+        return "24 jam".into();
+    }
+    if secs.is_multiple_of(86_400) {
+        return format!("{} hari", secs / 86_400);
+    }
+    if secs >= 3_600 {
+        return format!("{} jam", secs / 3_600);
+    }
+    format!("{} mnt", (secs / 60).max(1))
+}
+
+/// Extracts the user/phone segment before `@` (and before any `:device` suffix) from a JID.
+pub fn jid_user_tag(jid: &str) -> String {
+    let base = jid.split('@').next().unwrap_or(jid);
+    base.split(':').next().unwrap_or(base).to_owned()
+}
+
 /// Returns a display-safe short label for a raw WhatsApp JID (`628123...@s.whatsapp.net` -> `+628123...`).
 pub fn short_jid(jid: &str) -> String {
     let base = jid.split('@').next().unwrap_or(jid);
@@ -615,5 +698,13 @@ mod tests {
         assert_eq!(format_date_divider(now), "Hari ini");
         assert_eq!(format_date_divider(now - 86_400), "Kemarin");
         assert_eq!(format_date_divider(1_767_225_600), "1 Jan 2026");
+    }
+
+    #[test]
+    fn ephemeral_duration_formats_standard_whatsapp_timers() {
+        assert_eq!(format_ephemeral_duration(0), "");
+        assert_eq!(format_ephemeral_duration(86_400), "24 jam");
+        assert_eq!(format_ephemeral_duration(604_800), "7 hari");
+        assert_eq!(format_ephemeral_duration(7_776_000), "90 hari");
     }
 }

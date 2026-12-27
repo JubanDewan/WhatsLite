@@ -10,6 +10,7 @@ pub enum SpanKind {
     Strike,
     Code,
     Link(String),
+    Mention,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +132,24 @@ fn parse_segment(
             }
         }
 
+        // 3b. Group @mention token (`@Nama`, `@628...`) preceded by start or whitespace (never matches email addresses)
+        if bytes[i] == b'@' && is_mention_start_boundary(src, i) {
+            let end = find_mention_end(src, i + 1);
+            if end > i + 1 {
+                let token = &src[i..end];
+                let start = *utf16_pos;
+                push_str(out, utf16_pos, token);
+                let len = *utf16_pos - start;
+                spans.push(TextSpan {
+                    utf16_start: start,
+                    utf16_len: len,
+                    kind: SpanKind::Mention,
+                });
+                i = end;
+                continue;
+            }
+        }
+
         // 4. WhatsApp inline styles: *bold*, _italic_, ~strike~
         if allow_styles && matches!(bytes[i], b'*' | b'_' | b'~') {
             let marker = bytes[i];
@@ -174,6 +193,39 @@ fn find_inline_code_end(rest: &str) -> Option<usize> {
         }
     }
     None
+}
+
+fn is_mention_start_boundary(src: &str, idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let Some(prev) = src[..idx].chars().next_back() else {
+        return true;
+    };
+    prev.is_whitespace() || matches!(prev, '(' | '[' | '{' | ',' | ':' | ';')
+}
+
+fn find_mention_end(src: &str, start: usize) -> usize {
+    let mut end = start;
+    for (rel, ch) in src[start..].char_indices() {
+        if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-' | '+') {
+            end = start + rel + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    // Strip trailing sentence punctuation (e.g. `@Budi.`)
+    while end > start {
+        let Some(last) = src[start..end].chars().next_back() else {
+            break;
+        };
+        if matches!(last, '.' | '-' | '+') {
+            end -= last.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
 }
 
 fn is_url_start_boundary(src: &str, idx: usize) -> bool {

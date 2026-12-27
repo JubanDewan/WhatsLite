@@ -11,9 +11,9 @@ use windows_sys::Win32::Foundation::{COLORREF, RECT};
 use windows_sys::Win32::Graphics::Gdi::HDC;
 
 use crate::model::{
-    AppearanceConfig, ChatFilter, ChatMessage, ChatSummary, EditTarget, LinkState, MessageKind,
-    MessageStatus, PendingFile, Quote, format_bytes, format_date_divider, format_short_time,
-    local_day_key, short_jid,
+    AppearanceConfig, ChatFilter, ChatMessage, ChatSummary, EditTarget, GalleryItem, GalleryTab,
+    GroupMember, LinkState, MessageKind, MessageStatus, PendingFile, Quote, format_bytes,
+    format_date_divider, format_ephemeral_duration, format_short_time, local_day_key, short_jid,
 };
 use crate::richtext::{RichText, parse_whatsapp_text};
 use crate::ui::d2d::{D2dRenderer, FrameCanvas, HAlign, TextStyle, VAlign};
@@ -41,8 +41,13 @@ pub enum UiAction {
     ClickAttachment(usize),
     ClickQuote(usize),
     ClickJumpToBottom,
-    ClickThemeMenu,
-    ClickToggleTopmost,
+    ClickSettingsMenu,
+    ClickToggleGallery,
+    ClickCloseGallery,
+    SelectGalleryTab(GalleryTab),
+    ActivateGalleryItem(usize),
+    JumpToGalleryMsg(usize),
+    PickMention(usize),
     ClickToggleSidebar,
     ClickToggleInChatSearch,
     ClickInChatPrev,
@@ -88,8 +93,10 @@ pub struct FrameLayout {
     pub sidebar_rect: RECT,
     pub chat_list_rect: RECT,
     pub msg_view_rect: RECT,
+    pub gallery_rect: RECT,
     pub max_chat_scroll: i32,
     pub max_msg_scroll: i32,
+    pub max_gallery_scroll: i32,
 }
 
 pub struct PaintState<'a> {
@@ -108,6 +115,12 @@ pub struct PaintState<'a> {
     pub inchat_match_label: &'a str,
     pub highlight_msg_id: Option<&'a str>,
     pub unread_below: u32,
+    pub gallery_open: bool,
+    pub gallery_tab: GalleryTab,
+    pub gallery_items: &'a [GalleryItem],
+    pub gallery_scroll: i32,
+    pub mention_candidates: &'a [GroupMember],
+    pub mention_selected: usize,
     pub chats: &'a [ChatSummary],
     pub active_chat: Option<&'a str>,
     pub messages: &'a [ChatMessage],
@@ -152,6 +165,13 @@ pub struct ChildRects {
     pub newchat_edit: Option<RECT>,
 }
 
+fn gallery_panel_width(pane_w: i32, dpi: u32, open: bool) -> i32 {
+    if !open || pane_w < scale(380, dpi) {
+        return 0;
+    }
+    scale(272, dpi).min((pane_w * 42) / 100).max(scale(210, dpi))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compute_child_rects(
     width: i32,
@@ -162,6 +182,7 @@ pub fn compute_child_rects(
     sidebar_hidden: bool,
     inchat_search_open: bool,
     new_chat_open: bool,
+    gallery_open: bool,
 ) -> ChildRects {
     let s = |v: i32| scale(v, dpi);
     if show_pairing {
@@ -219,11 +240,22 @@ pub fn compute_child_rects(
     };
 
     let pane_x = if sidebar_hidden { 0 } else { sidebar_w + 1 };
+    let pane_w = (width - pane_x).max(0);
+    let gallery_w = if has_active_chat {
+        gallery_panel_width(pane_w, dpi, gallery_open)
+    } else {
+        0
+    };
+    let chat_right = if gallery_w > 0 {
+        width - gallery_w - 1
+    } else {
+        width
+    };
     let inchat_edit = if has_active_chat && inchat_search_open {
         Some(RECT {
             left: pane_x + s(14),
             top: header_h + s(8),
-            right: (width - s(166)).max(pane_x + s(100)),
+            right: (chat_right - s(166)).max(pane_x + s(100)),
             bottom: header_h + s(29),
         })
     } else {
@@ -236,7 +268,7 @@ pub fn compute_child_rects(
         Some(RECT {
             left: pane_x + s(14),
             top: height - composer_h + s(12),
-            right: (width - send_w - s(24)).max(pane_x + s(80)),
+            right: (chat_right - send_w - s(24)).max(pane_x + s(80)),
             bottom: height - s(11),
         })
     } else {
@@ -809,104 +841,37 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
     );
     cv.hline(pane_x, st.width, header_h, p.border);
 
-    // Header action buttons (right-to-left)
+    // Header action buttons (right-to-left): Setting at top-right (holds Top, Tema, Tray, Putus/Tautkan QR)
     let btn_h = s(28);
     let btn_y = (header_h - btn_h) / 2;
     let mut rx = st.width - s(10);
 
-    let (auth_label, auth_action, auth_color) = match st.link {
-        LinkState::Connected { .. } => ("Putus", UiAction::ClickLogout, p.text_muted),
-        _ => ("Tautkan QR", UiAction::ClickRelink, p.accent),
-    };
-    let auth_w = s(if auth_label.len() > 6 { 82 } else { 48 });
-    let auth_rect = RECT {
-        left: rx - auth_w,
+    let setting_w = s(64);
+    let setting_rect = RECT {
+        left: rx - setting_w,
         top: btn_y,
         right: rx,
         bottom: btn_y + btn_h,
     };
-    draw_button(
-        cv,
-        auth_rect,
-        auth_label,
-        p.input_bg,
-        auth_color,
-        TextStyle::Small,
-        s(6) as f32,
-    );
-    layout.hits.push(HitRegion {
-        rect: auth_rect,
-        action: auth_action,
-    });
-    rx = auth_rect.left - s(5);
-
-    let tray_w = s(40);
-    let tray_rect = RECT {
-        left: rx - tray_w,
-        top: btn_y,
-        right: rx,
-        bottom: btn_y + btn_h,
+    let setting_fg = if st.always_on_top || !matches!(st.link, LinkState::Connected { .. }) {
+        p.accent
+    } else {
+        p.text
     };
     draw_button(
         cv,
-        tray_rect,
-        "Tray",
+        setting_rect,
+        "Setting",
         p.input_bg,
-        p.text_muted,
+        setting_fg,
         TextStyle::Small,
         s(6) as f32,
     );
     layout.hits.push(HitRegion {
-        rect: tray_rect,
-        action: UiAction::ClickTray,
+        rect: setting_rect,
+        action: UiAction::ClickSettingsMenu,
     });
-    rx = tray_rect.left - s(5);
-
-    let theme_w = s(46);
-    let theme_rect = RECT {
-        left: rx - theme_w,
-        top: btn_y,
-        right: rx,
-        bottom: btn_y + btn_h,
-    };
-    draw_button(
-        cv,
-        theme_rect,
-        "Tema",
-        p.input_bg,
-        p.text,
-        TextStyle::Small,
-        s(6) as f32,
-    );
-    layout.hits.push(HitRegion {
-        rect: theme_rect,
-        action: UiAction::ClickThemeMenu,
-    });
-    rx = theme_rect.left - s(5);
-
-    if pane_w >= s(420) {
-        let top_w = s(36);
-        let top_rect = RECT {
-            left: rx - top_w,
-            top: btn_y,
-            right: rx,
-            bottom: btn_y + btn_h,
-        };
-        draw_button(
-            cv,
-            top_rect,
-            "Top",
-            if st.always_on_top { p.accent } else { p.input_bg },
-            if st.always_on_top { p.accent_text } else { p.text_muted },
-            TextStyle::Small,
-            s(6) as f32,
-        );
-        layout.hits.push(HitRegion {
-            rect: top_rect,
-            action: UiAction::ClickToggleTopmost,
-        });
-        rx = top_rect.left - s(5);
-    }
+    rx = setting_rect.left - s(5);
 
     if st.active_chat.is_some() {
         let attach_w = s(50);
@@ -930,6 +895,28 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             action: UiAction::ClickAttach,
         });
         rx = attach_rect.left - s(5);
+
+        let gal_w = s(50);
+        let gal_rect = RECT {
+            left: rx - gal_w,
+            top: btn_y,
+            right: rx,
+            bottom: btn_y + btn_h,
+        };
+        draw_button(
+            cv,
+            gal_rect,
+            "Galeri",
+            if st.gallery_open { p.accent } else { p.input_bg },
+            if st.gallery_open { p.accent_text } else { p.text_muted },
+            TextStyle::Small,
+            s(6) as f32,
+        );
+        layout.hits.push(HitRegion {
+            rect: gal_rect,
+            action: UiAction::ClickToggleGallery,
+        });
+        rx = gal_rect.left - s(5);
 
         let find_w = s(38);
         let find_rect = RECT {
@@ -983,13 +970,19 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             .map(|c| c.name.as_str())
             .unwrap_or(active_jid);
         let typing_label = st.typing_map.get(active_jid);
+        let eph_secs = active_summary.map(|c| c.ephemeral_secs).unwrap_or(0);
+        let eph_prefix = if eph_secs > 0 {
+            format!("⏱ Pesan sementara {} · ", format_ephemeral_duration(eph_secs))
+        } else {
+            String::new()
+        };
         let subtitle = if let Some(typing) = typing_label {
             typing.clone()
         } else if active_summary.is_some_and(|c| c.is_group) {
-            "Grup · Klik kanan pesan untuk balas/edit/hapus".to_owned()
+            format!("{eph_prefix}Grup · Ketik @ untuk tag anggota")
         } else {
             format!(
-                "{} · Klik kanan pesan untuk balas/edit/hapus",
+                "{eph_prefix}{} · Klik kanan pesan untuk balas/edit/hapus",
                 short_jid(active_jid)
             )
         };
@@ -1021,7 +1014,7 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             } else {
                 TextStyle::Small
             },
-            if typing_label.is_some() {
+            if typing_label.is_some() || eph_secs > 0 {
                 p.accent
             } else {
                 p.text_muted
@@ -1049,6 +1042,19 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         );
     }
 
+    // Split conversation pane when per-chat Gallery side panel is open
+    let gallery_w = if st.active_chat.is_some() {
+        gallery_panel_width(pane_w, st.dpi, st.gallery_open)
+    } else {
+        0
+    };
+    let chat_right = if gallery_w > 0 {
+        st.width - gallery_w - 1
+    } else {
+        st.width
+    };
+    let chat_pane_w = (chat_right - pane_x).max(0);
+
     // Optional In-Chat Search bar (Ctrl+F)
     let mut msg_top = header_h + 1;
     if st.active_chat.is_some() && st.inchat_search_open {
@@ -1056,15 +1062,15 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         let bar_rect = RECT {
             left: pane_x,
             top: msg_top,
-            right: st.width,
+            right: chat_right,
             bottom: msg_top + bar_h,
         };
         cv.fill_rect(bar_rect, p.header_bg);
-        cv.hline(pane_x, st.width, bar_rect.bottom, p.border);
+        cv.hline(pane_x, chat_right, bar_rect.bottom, p.border);
         let input_r = RECT {
             left: pane_x + s(10),
             top: msg_top + s(4),
-            right: (st.width - s(162)).max(pane_x + s(104)),
+            right: (chat_right - s(162)).max(pane_x + s(104)),
             bottom: msg_top + bar_h - s(4),
         };
         cv.rounded_card(input_r, p.input_bg, p.accent, s(6) as f32);
@@ -1074,7 +1080,7 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             RECT {
                 left: input_r.right + s(6),
                 top: msg_top,
-                right: st.width - s(94),
+                right: chat_right - s(94),
                 bottom: msg_top + bar_h,
             },
             TextStyle::Small,
@@ -1089,9 +1095,9 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         let nav_y = msg_top + s(6);
         let nav_b = msg_top + bar_h - s(6);
         let prev_r = RECT {
-            left: st.width - s(88),
+            left: chat_right - s(88),
             top: nav_y,
-            right: st.width - s(88) + nav_w,
+            right: chat_right - s(88) + nav_w,
             bottom: nav_b,
         };
         let next_r = RECT {
@@ -1121,17 +1127,17 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         let notice_rect = RECT {
             left: pane_x,
             top: msg_top,
-            right: st.width,
+            right: chat_right,
             bottom: msg_top + notice_h,
         };
         cv.fill_rect(notice_rect, p.quote_bg);
-        cv.hline(pane_x, st.width, notice_rect.bottom, p.border);
+        cv.hline(pane_x, chat_right, notice_rect.bottom, p.border);
         cv.draw_text(
             text,
             RECT {
                 left: pane_x + s(12),
                 top: notice_rect.top,
-                right: st.width - s(32),
+                right: chat_right - s(32),
                 bottom: notice_rect.bottom,
             },
             TextStyle::Small,
@@ -1144,9 +1150,9 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         cv.draw_text(
             "×",
             RECT {
-                left: st.width - s(28),
+                left: chat_right - s(28),
                 top: notice_rect.top,
-                right: st.width - s(6),
+                right: chat_right - s(6),
                 bottom: notice_rect.bottom,
             },
             TextStyle::Semibold,
@@ -1181,7 +1187,7 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
     layout.msg_view_rect = RECT {
         left: pane_x,
         top: msg_top,
-        right: st.width,
+        right: chat_right,
         bottom: msg_bottom,
     };
 
@@ -1195,8 +1201,13 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             st.appearance.wallpaper_dim,
             p,
         );
-        paint_messages(cv, st, layout, pane_x, pane_w, msg_top, msg_bottom);
+        paint_messages(cv, st, layout, pane_x, chat_pane_w, msg_top, msg_bottom);
         cv.pop_clip();
+
+        // Floating @mention candidate popup in groups (drawn directly above composer/banners)
+        if !st.mention_candidates.is_empty() {
+            paint_mention_popup(cv, st, layout, pane_x, chat_pane_w, msg_bottom);
+        }
 
         let mut bar_y = msg_bottom;
 
@@ -1205,11 +1216,11 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             let edit_rect = RECT {
                 left: pane_x,
                 top: bar_y,
-                right: st.width,
+                right: chat_right,
                 bottom: bar_y + banner_h,
             };
             cv.fill_rect(edit_rect, p.quote_bg);
-            cv.hline(pane_x, st.width, edit_rect.top, p.border);
+            cv.hline(pane_x, chat_right, edit_rect.top, p.border);
             cv.fill_rect(
                 RECT {
                     left: pane_x + s(10),
@@ -1226,7 +1237,7 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
                 RECT {
                     left: pane_x + s(20),
                     top: edit_rect.top,
-                    right: st.width - s(76),
+                    right: chat_right - s(76),
                     bottom: edit_rect.bottom,
                 },
                 TextStyle::Small,
@@ -1237,9 +1248,9 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
                 true,
             );
             let cancel_rect = RECT {
-                left: st.width - s(74),
+                left: chat_right - s(74),
                 top: edit_rect.top,
-                right: st.width - s(10),
+                right: chat_right - s(10),
                 bottom: edit_rect.bottom,
             };
             cv.draw_text(
@@ -1261,11 +1272,11 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             let reply_rect = RECT {
                 left: pane_x,
                 top: bar_y,
-                right: st.width,
+                right: chat_right,
                 bottom: bar_y + banner_h,
             };
             cv.fill_rect(reply_rect, p.quote_bg);
-            cv.hline(pane_x, st.width, reply_rect.top, p.border);
+            cv.hline(pane_x, chat_right, reply_rect.top, p.border);
             cv.fill_rect(
                 RECT {
                     left: pane_x + s(10),
@@ -1281,7 +1292,7 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
                 RECT {
                     left: pane_x + s(20),
                     top: reply_rect.top,
-                    right: st.width - s(76),
+                    right: chat_right - s(76),
                     bottom: reply_rect.bottom,
                 },
                 TextStyle::Small,
@@ -1292,9 +1303,9 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
                 true,
             );
             let cancel_rect = RECT {
-                left: st.width - s(74),
+                left: chat_right - s(74),
                 top: reply_rect.top,
-                right: st.width - s(10),
+                right: chat_right - s(10),
                 bottom: reply_rect.bottom,
             };
             cv.draw_text(
@@ -1319,11 +1330,11 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             let stage_rect = RECT {
                 left: pane_x,
                 top: bar_y,
-                right: st.width,
+                right: chat_right,
                 bottom: bar_y + pending_h,
             };
             cv.fill_rect(stage_rect, p.quote_bg);
-            cv.hline(pane_x, st.width, stage_rect.top, p.border);
+            cv.hline(pane_x, chat_right, stage_rect.top, p.border);
 
             let mut left_x = pane_x + s(10);
             if let Some(first_img) = st.pending_files.iter().find(|f| f.is_image) {
@@ -1346,9 +1357,9 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
 
             let cancel_w = s(78);
             let cancel_rect = RECT {
-                left: st.width - cancel_w - s(10),
+                left: chat_right - cancel_w - s(10),
                 top: stage_rect.top + s(6),
-                right: st.width - s(10),
+                right: chat_right - s(10),
                 bottom: stage_rect.top + s(24),
             };
             cv.draw_text(
@@ -1392,7 +1403,7 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             let mut chip_x = left_x;
             let chip_top = stage_rect.top + s(26);
             let chip_bot = stage_rect.bottom - s(6);
-            let max_chip_right = st.width - s(12);
+            let max_chip_right = chat_right - s(12);
             for (idx, pf) in st.pending_files.iter().enumerate() {
                 let short_name: String = pf.name.chars().take(20).collect();
                 let chip_label = format!("{short_name} ×");
@@ -1453,26 +1464,26 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             RECT {
                 left: pane_x,
                 top: comp_top,
-                right: st.width,
+                right: chat_right,
                 bottom: st.height,
             },
             p.composer_bg,
         );
-        cv.hline(pane_x, st.width, comp_top, p.border);
+        cv.hline(pane_x, chat_right, comp_top, p.border);
 
         let send_w = s(76);
         let input_frame = RECT {
             left: pane_x + s(10),
             top: comp_top + s(8),
-            right: (st.width - send_w - s(20)).max(pane_x + s(80)),
+            right: (chat_right - send_w - s(20)).max(pane_x + s(80)),
             bottom: st.height - s(8),
         };
         cv.rounded_card(input_frame, p.input_bg, p.border, s(6) as f32);
 
         let send_rect = RECT {
-            left: st.width - send_w - s(10),
+            left: chat_right - send_w - s(10),
             top: comp_top + s(10),
-            right: st.width - s(10),
+            right: chat_right - s(10),
             bottom: st.height - s(10),
         };
         let send_label = if st.edit_target.is_some() {
@@ -1493,9 +1504,27 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             rect: send_rect,
             action: UiAction::ClickSend,
         });
+
+        // Per-chat Media / Dokumen / Tautan Gallery side panel
+        if gallery_w > 0 {
+            cv.vline(chat_right, header_h + 1, st.height, p.border);
+            let gal_rect = RECT {
+                left: chat_right + 1,
+                top: header_h + 1,
+                right: st.width,
+                bottom: st.height,
+            };
+            layout.gallery_rect = gal_rect;
+            paint_gallery_panel(cv, st, layout, gal_rect);
+        } else {
+            layout.gallery_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            layout.max_gallery_scroll = 0;
+        }
     } else {
+        layout.gallery_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        layout.max_gallery_scroll = 0;
         cv.draw_text(
-            "WhatsLite siap digunakan.\n\n• Ctrl+V — Paste screenshot atau file dari Explorer (dengan caption)\n• Drag & drop — Seret satu/banyak foto & dokumen ke bar pratinjau\n• Ctrl+K  — Cari chat & pesan lokal (offline-first)\n• Ctrl+O  — Pilih foto atau dokumen\n• Ctrl+M  — Sembunyikan ke System Tray\n• Klik kanan pesan — Balas, Edit, Hapus, Salin, Reaksi, atau Unduh lampiran",
+            "WhatsLite siap digunakan.\n\n• Setting (pojok kanan atas) — Tema, Warna, Wallpaper, Always-on-Top, Tray, & Tautan\n• Ctrl+V — Paste screenshot atau file dari Explorer (dengan caption)\n• Drag & drop — Seret satu/banyak foto & dokumen ke bar pratinjau\n• Ctrl+K / Ctrl+F — Cari chat global atau cari teks di dalam percakapan\n• Galeri — Lihat semua Media, Dokumen, dan Tautan per chat langsung dari SQLite lokal\n• @ di grup — Tag anggota grup & lihat badge @ saat Anda disebut",
             RECT {
                 left: pane_x + s(32),
                 top: msg_top + s(48),
@@ -1630,8 +1659,12 @@ fn paint_chat_list(
         } else {
             0
         };
-        let preview_right = if badge_w > 0 {
-            sidebar_w - badge_w - s(16)
+        let mention_w = if chat.unread_mentions > 0 { s(20) } else { 0 };
+        let right_badges = badge_w
+            + mention_w
+            + if badge_w > 0 && mention_w > 0 { s(4) } else { 0 };
+        let preview_right = if right_badges > 0 {
+            sidebar_w - right_badges - s(16)
         } else {
             sidebar_w - s(10)
         };
@@ -1666,17 +1699,18 @@ fn paint_chat_list(
             true,
         );
 
+        let badge_h = s(18);
+        let mut badge_right = sidebar_w - s(10);
         if chat.unread > 0 {
             let badge_txt = if chat.unread > 99 {
                 "99+".to_owned()
             } else {
                 chat.unread.to_string()
             };
-            let badge_h = s(18);
             let badge_rect = RECT {
-                left: sidebar_w - badge_w - s(10),
+                left: badge_right - badge_w,
                 top: y + s(32),
-                right: sidebar_w - s(10),
+                right: badge_right,
                 bottom: y + s(32) + badge_h,
             };
             cv.rounded_card(badge_rect, p.badge_bg, p.badge_bg, (badge_h / 2) as f32);
@@ -1685,6 +1719,26 @@ fn paint_chat_list(
                 badge_rect,
                 TextStyle::Small,
                 p.badge_text,
+                HAlign::Center,
+                VAlign::Center,
+                false,
+                false,
+            );
+            badge_right = badge_rect.left - s(4);
+        }
+        if chat.unread_mentions > 0 {
+            let at_rect = RECT {
+                left: badge_right - mention_w,
+                top: y + s(32),
+                right: badge_right,
+                bottom: y + s(32) + badge_h,
+            };
+            cv.rounded_card(at_rect, p.accent, p.accent, (badge_h / 2) as f32);
+            cv.draw_text(
+                "@",
+                at_rect,
+                TextStyle::Semibold,
+                p.accent_text,
                 HAlign::Center,
                 VAlign::Center,
                 false,
@@ -1806,13 +1860,14 @@ struct MeasuredBubble {
     quote_h: i32,
     media_h: i32,
     is_photo_preview: bool,
+    is_sticker_preview: bool,
     body_h: i32,
     react_h: i32,
     rich: RichText,
 }
 
 fn previewable_image_path(msg: &ChatMessage) -> Option<(&Path, bool)> {
-    if msg.deleted || msg.kind != MessageKind::Image {
+    if msg.deleted || msg.view_once || msg.kind != MessageKind::Image {
         return None;
     }
     let media = msg.media.as_ref()?;
@@ -1827,6 +1882,14 @@ fn previewable_image_path(msg: &ChatMessage) -> Option<(&Path, bool)> {
         return Some((p, false));
     }
     None
+}
+
+fn previewable_sticker_path(msg: &ChatMessage) -> Option<&Path> {
+    if msg.deleted || msg.kind != MessageKind::Sticker {
+        return None;
+    }
+    let media = msg.media.as_ref()?;
+    media.local_path.as_deref().filter(|p| p.is_file())
 }
 
 fn paint_messages(
@@ -1991,20 +2054,25 @@ fn paint_messages(
             bottom: y + bubble_h,
         };
         let is_highlighted = st.highlight_msg_id == Some(msg.id.as_str());
-        let fill = if msg.from_me { p.bubble_out } else { p.bubble_in };
-        let border = if is_highlighted { p.accent } else { p.bubble_border };
-        cv.rounded_card(bubble_rect, fill, border, s(8) as f32);
-        if is_highlighted {
-            cv.fill_rect_alpha(
-                RECT {
-                    left: bubble_rect.left + 2,
-                    top: bubble_rect.top + 2,
-                    right: bubble_rect.right - 2,
-                    bottom: bubble_rect.bottom - 2,
-                },
-                p.accent,
-                0.14,
-            );
+        if m.is_sticker_preview && !is_highlighted {
+            // Transparent-friendly subtle backdrop so alpha stickers float cleanly over any wallpaper.
+            cv.fill_rect_alpha(bubble_rect, p.bg, 0.25);
+        } else {
+            let fill = if msg.from_me { p.bubble_out } else { p.bubble_in };
+            let border = if is_highlighted { p.accent } else { p.bubble_border };
+            cv.rounded_card(bubble_rect, fill, border, s(8) as f32);
+            if is_highlighted {
+                cv.fill_rect_alpha(
+                    RECT {
+                        left: bubble_rect.left + 2,
+                        top: bubble_rect.top + 2,
+                        right: bubble_rect.right - 2,
+                        bottom: bubble_rect.bottom - 2,
+                    },
+                    p.accent,
+                    0.14,
+                );
+            }
         }
 
         let mut cy = y + s(7);
@@ -2106,17 +2174,71 @@ fn paint_messages(
                 false,
             );
         } else {
-            if let Some(media) = &msg.media
-                && m.media_h > 0
-            {
+            if m.media_h > 0 && (msg.media.is_some() || msg.view_once || msg.kind != MessageKind::Text) {
                 let m_rect = RECT {
                     left: text_left,
                     top: cy,
                     right: text_right,
                     bottom: cy + m.media_h - s(4),
                 };
-                if m.is_photo_preview
+                if msg.view_once {
+                    cv.rounded_card(m_rect, p.quote_bg, p.accent, s(8) as f32);
+                    let title = format!("① {} sekali lihat", msg.kind.label());
+                    cv.draw_text(
+                        &title,
+                        RECT {
+                            left: m_rect.left + s(10),
+                            top: m_rect.top + s(3),
+                            right: m_rect.right - s(10),
+                            bottom: m_rect.top + s(22),
+                        },
+                        TextStyle::Semibold,
+                        p.accent,
+                        HAlign::Left,
+                        VAlign::Center,
+                        false,
+                        true,
+                    );
+                    cv.draw_text(
+                        "Hanya dapat dibuka di HP WhatsApp",
+                        RECT {
+                            left: m_rect.left + s(10),
+                            top: m_rect.top + s(22),
+                            right: m_rect.right - s(10),
+                            bottom: m_rect.bottom - s(3),
+                        },
+                        TextStyle::Small,
+                        p.text_muted,
+                        HAlign::Left,
+                        VAlign::Center,
+                        false,
+                        true,
+                    );
+                } else if m.is_sticker_preview
+                    && let Some(sticker_path) = previewable_sticker_path(msg)
+                {
+                    let drew = cv.draw_thumbnail(
+                        sticker_path,
+                        m_rect,
+                        s(148) as u32,
+                        s(148) as u32,
+                    );
+                    if !drew {
+                        cv.rounded_card(m_rect, p.quote_bg, p.border, s(8) as f32);
+                        cv.draw_text(
+                            "[Stiker]",
+                            m_rect,
+                            TextStyle::Small,
+                            p.text_muted,
+                            HAlign::Center,
+                            VAlign::Center,
+                            false,
+                            false,
+                        );
+                    }
+                } else if m.is_photo_preview
                     && let Some((img_path, is_full)) = previewable_image_path(msg)
+                    && let Some(media) = &msg.media
                 {
                     cv.rounded_card(m_rect, p.quote_bg, p.border, s(6) as f32);
                     let img_inner = RECT {
@@ -2167,7 +2289,7 @@ fn paint_messages(
                             true,
                         );
                     }
-                } else {
+                } else if let Some(media) = &msg.media {
                     cv.rounded_card(m_rect, p.quote_bg, p.border, s(6) as f32);
                     let name = media
                         .file_name
@@ -2179,6 +2301,8 @@ fn paint_messages(
                         .unwrap_or_default();
                     let status_txt = if media.local_path.is_some() {
                         "Tersimpan · Klik untuk buka"
+                    } else if msg.kind == MessageKind::Sticker && media.has_download_key {
+                        "Memuat stiker · Klik untuk unduh"
                     } else if media.has_download_key {
                         "Klik untuk unduh"
                     } else {
@@ -2401,6 +2525,7 @@ fn measure_bubble(
             quote_h: 0,
             media_h: 0,
             is_photo_preview: false,
+            is_sticker_preview: false,
             body_h,
             react_h: 0,
             rich: RichText::default(),
@@ -2408,8 +2533,13 @@ fn measure_bubble(
     }
 
     let quote_h = if msg.quote.is_some() { s(40) } else { 0 };
+    let is_sticker_preview = previewable_sticker_path(msg).is_some();
     let is_photo_preview = previewable_image_path(msg).is_some();
-    let media_h = if is_photo_preview {
+    let media_h = if msg.view_once {
+        s(48)
+    } else if is_sticker_preview {
+        s(138)
+    } else if is_photo_preview {
         s(176)
     } else if msg.media.is_some() || msg.kind != MessageKind::Text {
         s(46)
@@ -2417,7 +2547,11 @@ fn measure_bubble(
         0
     };
 
-    let rich = parse_whatsapp_text(&msg.body);
+    let rich = if msg.view_once {
+        RichText::default()
+    } else {
+        parse_whatsapp_text(&msg.body)
+    };
     let (body_w, body_h) = if rich.plain.is_empty() {
         (0, 0)
     } else {
@@ -2425,10 +2559,12 @@ fn measure_bubble(
         (w, h.max(s(19)))
     };
 
-    let min_w = if is_photo_preview {
+    let min_w = if is_sticker_preview {
+        s(156)
+    } else if is_photo_preview {
         s(248)
-    } else if media_h > 0 || quote_h > 0 {
-        s(230)
+    } else if msg.view_once || media_h > 0 || quote_h > 0 {
+        s(236)
     } else if msg.edited {
         s(132)
     } else {
@@ -2449,9 +2585,371 @@ fn measure_bubble(
         quote_h,
         media_h,
         is_photo_preview,
+        is_sticker_preview,
         body_h,
         react_h,
         rich,
+    }
+}
+
+fn paint_gallery_panel(
+    cv: &mut FrameCanvas<'_>,
+    st: &PaintState<'_>,
+    layout: &mut FrameLayout,
+    rect: RECT,
+) {
+    let s = |v: i32| scale(v, st.dpi);
+    let p = st.palette;
+    cv.fill_rect(rect, p.sidebar_bg);
+
+    let top_h = s(36);
+    cv.draw_text(
+        "Galeri Chat",
+        RECT {
+            left: rect.left + s(12),
+            top: rect.top,
+            right: rect.right - s(36),
+            bottom: rect.top + top_h,
+        },
+        TextStyle::Semibold,
+        p.text,
+        HAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+    let close_r = RECT {
+        left: rect.right - s(32),
+        top: rect.top + s(6),
+        right: rect.right - s(8),
+        bottom: rect.top + top_h - s(6),
+    };
+    draw_button(
+        cv,
+        close_r,
+        "×",
+        p.input_bg,
+        p.text_muted,
+        TextStyle::Semibold,
+        s(5) as f32,
+    );
+    layout.hits.push(HitRegion {
+        rect: close_r,
+        action: UiAction::ClickCloseGallery,
+    });
+
+    // 3 compact tabs: Media / Dokumen / Tautan
+    let tab_y = rect.top + top_h;
+    let tab_h = s(30);
+    let tabs = [
+        ("Media", GalleryTab::Media),
+        ("Dokumen", GalleryTab::Docs),
+        ("Tautan", GalleryTab::Links),
+    ];
+    let pad = s(8);
+    let gap = s(4);
+    let avail = (rect.right - rect.left - pad * 2 - gap * 2).max(s(120));
+    let tab_w = avail / 3;
+    for (i, (label, tab)) in tabs.iter().enumerate() {
+        let x = rect.left + pad + (i as i32) * (tab_w + gap);
+        let r = RECT {
+            left: x,
+            top: tab_y + s(2),
+            right: if i == 2 { rect.right - pad } else { x + tab_w },
+            bottom: tab_y + tab_h - s(4),
+        };
+        let active = st.gallery_tab == *tab;
+        draw_button(
+            cv,
+            r,
+            label,
+            if active { p.accent } else { p.input_bg },
+            if active { p.accent_text } else { p.text_muted },
+            TextStyle::Small,
+            s(8) as f32,
+        );
+        layout.hits.push(HitRegion {
+            rect: r,
+            action: UiAction::SelectGalleryTab(*tab),
+        });
+    }
+
+    let list_top = tab_y + tab_h + s(2);
+    cv.hline(rect.left, rect.right, list_top, p.border);
+    let list_rect = RECT {
+        left: rect.left,
+        top: list_top + 1,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+
+    let row_h = s(56);
+    let total_h = (st.gallery_items.len() as i32) * row_h;
+    let view_h = (list_rect.bottom - list_rect.top).max(1);
+    layout.max_gallery_scroll = (total_h - view_h).max(0);
+    let scroll = st.gallery_scroll.clamp(0, layout.max_gallery_scroll);
+
+    cv.push_clip(list_rect);
+    if st.gallery_items.is_empty() {
+        let empty_msg = match st.gallery_tab {
+            GalleryTab::Media => "Belum ada foto atau video di chat ini.",
+            GalleryTab::Docs => "Belum ada dokumen di chat ini.",
+            GalleryTab::Links => "Belum ada tautan di chat ini.",
+        };
+        cv.draw_text(
+            empty_msg,
+            RECT {
+                left: list_rect.left + s(12),
+                top: list_rect.top + s(16),
+                right: list_rect.right - s(12),
+                bottom: list_rect.top + s(60),
+            },
+            TextStyle::Small,
+            p.text_muted,
+            HAlign::Left,
+            VAlign::Top,
+            true,
+            false,
+        );
+        cv.pop_clip();
+        return;
+    }
+
+    for (idx, item) in st.gallery_items.iter().enumerate() {
+        let y = list_rect.top + (idx as i32) * row_h - scroll;
+        let row_r = RECT {
+            left: list_rect.left,
+            top: y,
+            right: list_rect.right,
+            bottom: y + row_h,
+        };
+        if row_r.bottom <= list_rect.top || row_r.top >= list_rect.bottom {
+            continue;
+        }
+
+        let icon_r = RECT {
+            left: row_r.left + s(8),
+            top: y + s(7),
+            right: row_r.left + s(50),
+            bottom: y + row_h - s(7),
+        };
+        cv.rounded_card(icon_r, p.input_bg, p.border, s(6) as f32);
+        let mut drew_thumb = false;
+        if st.gallery_tab == GalleryTab::Media {
+            let pth = item
+                .local_path
+                .as_deref()
+                .filter(|p| p.is_file())
+                .or_else(|| item.thumb_path.as_deref().filter(|p| p.is_file()));
+            if let Some(img_p) = pth {
+                let inner = RECT {
+                    left: icon_r.left + 1,
+                    top: icon_r.top + 1,
+                    right: icon_r.right - 1,
+                    bottom: icon_r.bottom - 1,
+                };
+                drew_thumb = cv.draw_thumbnail(img_p, inner, s(64) as u32, s(64) as u32);
+            }
+        }
+        if !drew_thumb {
+            let glyph = match st.gallery_tab {
+                GalleryTab::Media => {
+                    if item.kind == MessageKind::Video {
+                        "🎬"
+                    } else {
+                        "🖼"
+                    }
+                }
+                GalleryTab::Docs => "📄",
+                GalleryTab::Links => "🔗",
+            };
+            cv.draw_text(
+                glyph,
+                icon_r,
+                TextStyle::Regular,
+                p.accent,
+                HAlign::Center,
+                VAlign::Center,
+                false,
+                false,
+            );
+        }
+
+        let jump_w = s(24);
+        let jump_r = RECT {
+            left: row_r.right - jump_w - s(8),
+            top: y + (row_h - s(24)) / 2,
+            right: row_r.right - s(8),
+            bottom: y + (row_h + s(24)) / 2,
+        };
+        draw_button(
+            cv,
+            jump_r,
+            "↗",
+            p.input_bg,
+            p.text_muted,
+            TextStyle::Small,
+            s(5) as f32,
+        );
+
+        let text_left = icon_r.right + s(8);
+        let text_right = jump_r.left - s(6);
+        cv.draw_text(
+            &item.title,
+            RECT {
+                left: text_left,
+                top: y + s(8),
+                right: text_right,
+                bottom: y + s(27),
+            },
+            TextStyle::Semibold,
+            if st.gallery_tab == GalleryTab::Links {
+                p.link
+            } else {
+                p.text
+            },
+            HAlign::Left,
+            VAlign::Center,
+            false,
+            true,
+        );
+        let meta = format!("{} · {}", item.subtitle, format_short_time(item.ts));
+        cv.draw_text(
+            &meta,
+            RECT {
+                left: text_left,
+                top: y + s(28),
+                right: text_right,
+                bottom: y + row_h - s(7),
+            },
+            TextStyle::Small,
+            p.text_muted,
+            HAlign::Left,
+            VAlign::Center,
+            false,
+            true,
+        );
+        cv.hline(row_r.left + s(8), row_r.right - s(8), row_r.bottom - 1, p.border);
+
+        let open_hit = clamp_rect_y(
+            RECT {
+                left: row_r.left,
+                top: row_r.top,
+                right: jump_r.left - s(2),
+                bottom: row_r.bottom,
+            },
+            list_rect.top,
+            list_rect.bottom,
+        );
+        if open_hit.bottom > open_hit.top {
+            layout.hits.push(HitRegion {
+                rect: open_hit,
+                action: UiAction::ActivateGalleryItem(idx),
+            });
+        }
+        let jump_hit = clamp_rect_y(jump_r, list_rect.top, list_rect.bottom);
+        if jump_hit.bottom > jump_hit.top {
+            layout.hits.push(HitRegion {
+                rect: jump_hit,
+                action: UiAction::JumpToGalleryMsg(idx),
+            });
+        }
+    }
+    cv.pop_clip();
+}
+
+fn paint_mention_popup(
+    cv: &mut FrameCanvas<'_>,
+    st: &PaintState<'_>,
+    layout: &mut FrameLayout,
+    pane_x: i32,
+    chat_pane_w: i32,
+    anchor_bottom: i32,
+) {
+    let s = |v: i32| scale(v, st.dpi);
+    let p = st.palette;
+    let count = st.mention_candidates.len().min(6);
+    if count == 0 {
+        return;
+    }
+    let row_h = s(32);
+    let header_h = s(22);
+    let pop_w = s(280).min((chat_pane_w - s(20)).max(s(160)));
+    let pop_h = header_h + (count as i32) * row_h + s(6);
+    let left = pane_x + s(12);
+    let top = (anchor_bottom - pop_h - s(6)).max(s(54));
+    let pop_rect = RECT {
+        left,
+        top,
+        right: left + pop_w,
+        bottom: top + pop_h,
+    };
+    cv.rounded_card(pop_rect, p.sidebar_bg, p.accent, s(8) as f32);
+    cv.draw_text(
+        "Tag anggota grup (↑↓ pilih · Enter/Tab sisipkan)",
+        RECT {
+            left: pop_rect.left + s(10),
+            top: pop_rect.top + s(3),
+            right: pop_rect.right - s(10),
+            bottom: pop_rect.top + header_h,
+        },
+        TextStyle::Small,
+        p.text_muted,
+        HAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+    cv.hline(pop_rect.left + 1, pop_rect.right - 1, pop_rect.top + header_h, p.border);
+
+    let y0 = pop_rect.top + header_h + s(2);
+    for (idx, member) in st.mention_candidates.iter().take(count).enumerate() {
+        let ry = y0 + (idx as i32) * row_h;
+        let row_r = RECT {
+            left: pop_rect.left + s(4),
+            top: ry,
+            right: pop_rect.right - s(4),
+            bottom: ry + row_h,
+        };
+        if idx == st.mention_selected {
+            cv.rounded_card(row_r, p.sidebar_active, p.sidebar_active, s(5) as f32);
+        }
+        let tag_txt = format!("+{}", member.user_tag);
+        let tag_w = s(96);
+        cv.draw_text(
+            &format!("@{}", member.display_name),
+            RECT {
+                left: row_r.left + s(8),
+                top: row_r.top,
+                right: row_r.right - tag_w - s(6),
+                bottom: row_r.bottom,
+            },
+            TextStyle::Semibold,
+            if idx == st.mention_selected { p.accent } else { p.text },
+            HAlign::Left,
+            VAlign::Center,
+            false,
+            true,
+        );
+        cv.draw_text(
+            &tag_txt,
+            RECT {
+                left: row_r.right - tag_w,
+                top: row_r.top,
+                right: row_r.right - s(8),
+                bottom: row_r.bottom,
+            },
+            TextStyle::Small,
+            p.text_muted,
+            HAlign::Right,
+            VAlign::Center,
+            false,
+            true,
+        );
+        layout.hits.push(HitRegion {
+            rect: row_r,
+            action: UiAction::PickMention(idx),
+        });
     }
 }
 
@@ -2495,7 +2993,7 @@ mod tests {
         assert_eq!(scale(100, 96), 100);
         assert_eq!(scale(100, 144), 150);
 
-        let main = compute_child_rects(980, 660, 96, false, true, false, false, false);
+        let main = compute_child_rects(980, 660, 96, false, true, false, false, false, false);
         let search = main.search_edit.unwrap();
         let composer = main.composer_edit.unwrap();
         assert!(main.phone_edit.is_none());
@@ -2503,11 +3001,14 @@ mod tests {
         assert!(composer.left > search.right);
         assert!(composer.right < 980 && composer.bottom < 660);
 
-        let focus = compute_child_rects(980, 660, 96, false, true, true, true, false);
+        let with_gal = compute_child_rects(980, 660, 96, false, true, false, false, false, true);
+        assert!(with_gal.composer_edit.unwrap().right < composer.right);
+
+        let focus = compute_child_rects(980, 660, 96, false, true, true, true, false, false);
         assert!(focus.search_edit.is_none());
         assert!(focus.inchat_edit.is_some());
 
-        let pair = compute_child_rects(980, 660, 96, true, false, false, false, false);
+        let pair = compute_child_rects(980, 660, 96, true, false, false, false, false, false);
         assert!(pair.search_edit.is_none());
         assert!(pair.composer_edit.is_none());
         let phone = pair.phone_edit.unwrap();
