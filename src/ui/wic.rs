@@ -202,6 +202,14 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8], out_path: &Path)
     Ok(())
 }
 
+/// Resizes an arbitrary user wallpaper image (JPG/PNG/WebP/BMP) down to at most `1280x800`
+/// and saves a fast-loading PNG cache so startup & RAM stay ultra-lightweight (~2-4 MB max).
+pub fn prepare_wallpaper_cache(src: &Path, dst_png: &Path) -> Result<(), String> {
+    let decoded = decode_thumbnail(src, 1280, 800)
+        .ok_or_else(|| "Gagal membaca file gambar wallpaper (format tidak didukung).".to_owned())?;
+    encode_bgra_to_png(decoded.width, decoded.height, &decoded.pixels, dst_png)
+}
+
 pub fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if src_w <= max_w && src_h <= max_h {
         return (src_w.max(1), src_h.max(1));
@@ -244,5 +252,9 @@ mod tests {
         assert_eq!(decoded.width, 32);
         assert_eq!(decoded.height, 16);
         assert_eq!(decoded.pixels.len(), (32 * 16 * 4) as usize);
+
+        let wp_out = dir.path().join("wallpaper.png");
+        prepare_wallpaper_cache(&png_path, &wp_out).unwrap();
+        assert!(wp_out.is_file());
     }
 }

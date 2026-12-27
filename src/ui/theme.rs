@@ -14,13 +14,54 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
 };
 
+use crate::model::{AppearanceConfig, ThemeMode};
+
 const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_CAPTION_COLOR: u32 = 35;
 
+/// Curated accent presets (`0x00RRGGBB`, `None` = default WhatsApp Emerald).
+pub const ACCENT_PRESETS: &[(&str, Option<u32>)] = &[
+    ("Emerald (Default)", None),
+    ("Ocean Blue", Some(0x2B7DE9)),
+    ("Teal Cyan", Some(0x0E9AA7)),
+    ("Indigo Slate", Some(0x6366F1)),
+    ("Sunset Amber", Some(0xD97706)),
+    ("Rose Coral", Some(0xE11D48)),
+    ("Monochrome", Some(0x64748B)),
+];
+
 #[inline]
 pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+#[inline]
+fn unpack_rgb(c: COLORREF) -> (u8, u8, u8) {
+    ((c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8)
+}
+
+#[inline]
+fn blend(base: COLORREF, tint: COLORREF, alpha: f32) -> COLORREF {
+    let (br, bg, bb) = unpack_rgb(base);
+    let (tr, tg, tb) = unpack_rgb(tint);
+    let mix = |a: u8, b: u8| -> u8 {
+        ((a as f32) * (1.0 - alpha) + (b as f32) * alpha)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    rgb(mix(br, tr), mix(bg, tg), mix(bb, tb))
+}
+
+#[inline]
+fn contrast_fg(c: COLORREF) -> COLORREF {
+    let (r, g, b) = unpack_rgb(c);
+    let luma = 0.299 * (r as f32) + 0.587 * (g as f32) + 0.114 * (b as f32);
+    if luma > 165.0 {
+        rgb(14, 18, 22)
+    } else {
+        rgb(255, 255, 255)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -107,12 +148,71 @@ impl Palette {
         }
     }
 
+    pub fn oled() -> Self {
+        Self {
+            dark: true,
+            bg: rgb(0, 0, 0),
+            sidebar_bg: rgb(11, 14, 18),
+            sidebar_active: rgb(14, 42, 36),
+            sidebar_hover: rgb(20, 25, 31),
+            header_bg: rgb(11, 14, 18),
+            composer_bg: rgb(11, 14, 18),
+            input_bg: rgb(22, 27, 33),
+            border: rgb(34, 41, 50),
+            text: rgb(242, 245, 248),
+            text_muted: rgb(142, 154, 168),
+            accent: rgb(0, 178, 140),
+            accent_text: rgb(255, 255, 255),
+            bubble_out: rgb(12, 62, 51),
+            bubble_in: rgb(20, 25, 31),
+            bubble_border: rgb(38, 46, 56),
+            quote_bg: rgb(16, 21, 27),
+            badge_bg: rgb(0, 178, 140),
+            badge_text: rgb(10, 16, 14),
+            danger: rgb(238, 96, 96),
+            warning: rgb(236, 178, 70),
+            tick_read: rgb(83, 189, 235),
+            link: rgb(96, 188, 255),
+        }
+    }
+
     pub fn for_system() -> Self {
         if system_uses_dark_mode() {
             Self::dark()
         } else {
             Self::light()
         }
+    }
+
+    /// Derives a full contrast-safe palette from the user's `AppearanceConfig` (theme + optional custom accent).
+    pub fn from_appearance(cfg: &AppearanceConfig) -> Self {
+        let mut p = match cfg.theme_mode {
+            ThemeMode::Auto => Self::for_system(),
+            ThemeMode::Dark => Self::dark(),
+            ThemeMode::Light => Self::light(),
+            ThemeMode::Oled => Self::oled(),
+        };
+        if let Some(rrggbb) = cfg.accent_rgb {
+            let r = ((rrggbb >> 16) & 0xFF) as u8;
+            let g = ((rrggbb >> 8) & 0xFF) as u8;
+            let b = (rrggbb & 0xFF) as u8;
+            let accent = rgb(r, g, b);
+            let fg = contrast_fg(accent);
+            p.accent = accent;
+            p.accent_text = fg;
+            p.badge_bg = accent;
+            p.badge_text = fg;
+            if p.dark {
+                p.bubble_out = blend(p.bg, accent, 0.34);
+                p.sidebar_active = blend(p.sidebar_bg, accent, 0.22);
+                p.link = blend(accent, rgb(255, 255, 255), 0.32);
+            } else {
+                p.bubble_out = blend(rgb(255, 255, 255), accent, 0.16);
+                p.sidebar_active = blend(rgb(255, 255, 255), accent, 0.12);
+                p.link = blend(accent, rgb(0, 0, 0), 0.20);
+            }
+        }
+        p
     }
 }
 
@@ -202,8 +302,9 @@ pub struct GdiResources {
 }
 
 impl GdiResources {
-    pub fn new(dpi: u32, palette: &Palette) -> Self {
-        let scale = |pt: i32| -((pt * dpi as i32 + 36) / 72);
+    pub fn new(dpi: u32, palette: &Palette, font_zoom: u8) -> Self {
+        let zoom = i32::from(font_zoom.clamp(80, 150));
+        let scale = |pt: i32| -((pt * dpi as i32 * zoom + 3600) / 7200);
         let segoe = to_wide("Segoe UI");
         let consolas = to_wide("Consolas");
         Self {
@@ -267,4 +368,30 @@ fn make_font(face: &[u16], height: i32, weight: i32) -> HFONT {
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_accent_derives_readable_palette_for_dark_oled_and_light() {
+        for mode in [ThemeMode::Dark, ThemeMode::Oled, ThemeMode::Light] {
+            let cfg = AppearanceConfig {
+                theme_mode: mode,
+                accent_rgb: Some(0x2B7DE9),
+                ..Default::default()
+            };
+            let p = Palette::from_appearance(&cfg);
+            assert_eq!(p.accent, rgb(0x2B, 0x7D, 0xE9));
+            assert_eq!(p.accent_text, rgb(255, 255, 255));
+        }
+        // Bright yellow accent must automatically pick dark foreground text.
+        let bright = Palette::from_appearance(&AppearanceConfig {
+            theme_mode: ThemeMode::Dark,
+            accent_rgb: Some(0xFACC15),
+            ..Default::default()
+        });
+        assert_eq!(bright.accent_text, rgb(14, 18, 22));
+    }
 }

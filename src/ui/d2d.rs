@@ -39,8 +39,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, DeleteDC, DeleteObject, HDC, SRCCOPY, SelectObject,
 };
 
+use crate::model::WallpaperKind;
 use crate::richtext::{RichText, SpanKind};
-use crate::ui::theme::to_wide;
+use crate::ui::theme::{Palette, to_wide};
 use crate::ui::wic;
 
 /// Strict upper bound on decoded thumbnail bitmaps kept in RAM (5–10 range requested by user).
@@ -78,6 +79,13 @@ struct ThumbEntry {
     last_used: u64,
 }
 
+struct WallpaperEntry {
+    path: PathBuf,
+    bitmap: ID2D1Bitmap,
+    width: u32,
+    height: u32,
+}
+
 pub struct D2dRenderer {
     d2d_factory: ID2D1Factory,
     dwrite: IDWriteFactory,
@@ -85,6 +93,7 @@ pub struct D2dRenderer {
     brush: ID2D1SolidColorBrush,
     link_brush: ID2D1SolidColorBrush,
     dpi: u32,
+    font_zoom: u8,
     fmt_regular: IDWriteTextFormat,
     fmt_italic: IDWriteTextFormat,
     fmt_semibold: IDWriteTextFormat,
@@ -94,18 +103,21 @@ pub struct D2dRenderer {
     fmt_code: IDWriteTextFormat,
     thumbs: Vec<ThumbEntry>,
     failed_thumbs: HashSet<PathBuf>,
+    wallpaper: Option<WallpaperEntry>,
+    failed_wallpaper: Option<PathBuf>,
     lru_clock: u64,
 }
 
 impl D2dRenderer {
-    pub fn new(dpi: u32) -> windows::core::Result<Self> {
+    pub fn new(dpi: u32, font_zoom: u8) -> windows::core::Result<Self> {
+        let zoom = font_zoom.clamp(80, 150);
         // SAFETY: Direct2D & DirectWrite factories are standard thread-local/shared COM factories.
         unsafe {
             let d2d_factory: ID2D1Factory =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let (rt, brush, link_brush) = create_dc_target(&d2d_factory)?;
-            let formats = create_formats(&dwrite, dpi)?;
+            let formats = create_formats(&dwrite, dpi, zoom)?;
             Ok(Self {
                 d2d_factory,
                 dwrite,
@@ -113,6 +125,7 @@ impl D2dRenderer {
                 brush,
                 link_brush,
                 dpi,
+                font_zoom: zoom,
                 fmt_regular: formats.0,
                 fmt_italic: formats.1,
                 fmt_semibold: formats.2,
@@ -122,14 +135,17 @@ impl D2dRenderer {
                 fmt_code: formats.6,
                 thumbs: Vec::with_capacity(MAX_THUMB_CACHE),
                 failed_thumbs: HashSet::new(),
+                wallpaper: None,
+                failed_wallpaper: None,
                 lru_clock: 0,
             })
         }
     }
 
-    pub fn update_dpi(&mut self, dpi: u32) {
+    pub fn update_dpi_and_zoom(&mut self, dpi: u32, font_zoom: u8) {
         self.dpi = dpi;
-        if let Ok(formats) = unsafe { create_formats(&self.dwrite, dpi) } {
+        self.font_zoom = font_zoom.clamp(80, 150);
+        if let Ok(formats) = unsafe { create_formats(&self.dwrite, dpi, self.font_zoom) } {
             self.fmt_regular = formats.0;
             self.fmt_italic = formats.1;
             self.fmt_semibold = formats.2;
@@ -140,10 +156,16 @@ impl D2dRenderer {
         }
     }
 
-    /// Clears cached thumbnail bitmaps (e.g., when switching chats or freeing memory on minimize).
+    /// Clears cached thumbnail bitmaps (e.g., after download or when freeing memory on tray hide).
     pub fn clear_thumb_cache(&mut self) {
         self.thumbs.clear();
         self.failed_thumbs.clear();
+    }
+
+    /// Releases the cached wallpaper bitmap (called on tray hide or when wallpaper changes/disables).
+    pub fn clear_wallpaper_cache(&mut self) {
+        self.wallpaper = None;
+        self.failed_wallpaper = None;
     }
 
     /// Renders a frame into a 32-bit DIB offscreen DC with Direct2D/DirectWrite and blits once to `hdc`.
@@ -203,6 +225,7 @@ impl D2dRenderer {
                     && let Ok((rt, brush, link_brush)) = create_dc_target(&self.d2d_factory)
                 {
                     self.thumbs.clear();
+                    self.wallpaper = None;
                     self.rt = rt;
                     self.brush = brush;
                     self.link_brush = link_brush;
@@ -295,6 +318,52 @@ impl D2dRenderer {
         Some(self.thumbs.len() - 1)
     }
 
+    fn ensure_wallpaper(&mut self, path: &Path) -> bool {
+        if let Some(wp) = &self.wallpaper
+            && wp.path == path
+        {
+            return true;
+        }
+        if self.failed_wallpaper.as_deref() == Some(path) {
+            return false;
+        }
+        let Some(decoded) = wic::decode_thumbnail(path, 1280, 800) else {
+            self.wallpaper = None;
+            self.failed_wallpaper = Some(path.to_path_buf());
+            return false;
+        };
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U {
+            width: decoded.width,
+            height: decoded.height,
+        };
+        let Ok(bitmap) = (unsafe {
+            self.rt.CreateBitmap(
+                size,
+                Some(decoded.pixels.as_ptr().cast()),
+                decoded.width * 4,
+                &props,
+            )
+        }) else {
+            return false;
+        };
+        self.failed_wallpaper = None;
+        self.wallpaper = Some(WallpaperEntry {
+            path: path.to_path_buf(),
+            bitmap,
+            width: decoded.width,
+            height: decoded.height,
+        });
+        true
+    }
+
     fn build_rich_layout(
         &self,
         rich: &RichText,
@@ -304,7 +373,7 @@ impl D2dRenderer {
     ) -> Option<IDWriteTextLayout> {
         let wide: Vec<u16> = rich.plain.encode_utf16().collect();
         let consolas = to_wide("Consolas");
-        let code_px = 9.3 * (self.dpi as f32) / 72.0;
+        let code_px = 9.3 * (self.dpi as f32) * (self.font_zoom as f32) / 7200.0;
 
         unsafe {
             let layout = self
@@ -445,6 +514,106 @@ impl<'a> FrameCanvas<'a> {
     pub fn pop_clip(&mut self) {
         unsafe {
             self.renderer.rt.PopAxisAlignedClip();
+        }
+    }
+
+    /// Paints the chat viewport background: solid color, zero-RAM procedural subtle geometric pattern,
+    /// or a cached aspect-filled custom wallpaper image with a contrast-preserving dimmer overlay.
+    pub fn draw_chat_wallpaper(
+        &mut self,
+        area: RECT,
+        kind: WallpaperKind,
+        image_path: Option<&Path>,
+        dim_pct: u8,
+        palette: &Palette,
+    ) {
+        let aw = (area.right - area.left).max(1);
+        let ah = (area.bottom - area.top).max(1);
+        match kind {
+            WallpaperKind::Solid => {
+                self.fill_rect(area, palette.bg);
+            }
+            WallpaperKind::Pattern => {
+                self.fill_rect(area, palette.bg);
+                let step = 28i32;
+                let mut dot_c = to_d2d_color(palette.accent);
+                dot_c.a = if palette.dark { 0.11 } else { 0.12 };
+                let mut cross_c = to_d2d_color(palette.border);
+                cross_c.a = if palette.dark { 0.35 } else { 0.55 };
+                unsafe {
+                    let mut row = 0;
+                    let mut y = area.top + 10;
+                    while y < area.bottom {
+                        let x_off = if row % 2 == 0 { 0 } else { step / 2 };
+                        let mut x = area.left + 10 + x_off;
+                        while x < area.right {
+                            self.renderer.brush.SetColor(&dot_c);
+                            let r = D2D_RECT_F {
+                                left: x as f32,
+                                top: y as f32,
+                                right: (x + 2) as f32,
+                                bottom: (y + 2) as f32,
+                            };
+                            self.renderer.rt.FillRectangle(&r, &self.renderer.brush);
+                            if (x + y) % 56 < 28 {
+                                self.renderer.brush.SetColor(&cross_c);
+                                self.renderer.rt.DrawLine(
+                                    Vector2 {
+                                        X: (x + 12) as f32,
+                                        Y: (y + 10) as f32,
+                                    },
+                                    Vector2 {
+                                        X: (x + 16) as f32,
+                                        Y: (y + 14) as f32,
+                                    },
+                                    &self.renderer.brush,
+                                    1.0,
+                                    None,
+                                );
+                            }
+                            x += step;
+                        }
+                        y += step;
+                        row += 1;
+                    }
+                }
+            }
+            WallpaperKind::Image => {
+                self.fill_rect(area, palette.bg);
+                if let Some(p) = image_path
+                    && self.renderer.ensure_wallpaper(p)
+                    && let Some(wp) = &self.renderer.wallpaper
+                {
+                    // Center-crop (aspect-fill) so the wallpaper fills the chat pane without stretching.
+                    let img_w = wp.width as f32;
+                    let img_h = wp.height as f32;
+                    let dst_w = aw as f32;
+                    let dst_h = ah as f32;
+                    let scale = (dst_w / img_w).max(dst_h / img_h);
+                    let src_w = dst_w / scale;
+                    let src_h = dst_h / scale;
+                    let src_x = ((img_w - src_w) * 0.5).max(0.0);
+                    let src_y = ((img_h - src_h) * 0.5).max(0.0);
+                    let src_rect = D2D_RECT_F {
+                        left: src_x,
+                        top: src_y,
+                        right: (src_x + src_w).min(img_w),
+                        bottom: (src_y + src_h).min(img_h),
+                    };
+                    let dst_rect = to_d2d_rect(area);
+                    unsafe {
+                        self.renderer.rt.DrawBitmap(
+                            &wp.bitmap,
+                            Some(&dst_rect),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            Some(&src_rect),
+                        );
+                    }
+                    let dim_alpha = (dim_pct.clamp(10, 85) as f32) / 100.0;
+                    self.fill_rect_alpha(area, palette.bg, dim_alpha);
+                }
+            }
         }
     }
 
@@ -707,6 +876,7 @@ unsafe fn create_dc_target(
 unsafe fn create_formats(
     dwrite: &IDWriteFactory,
     dpi: u32,
+    font_zoom: u8,
 ) -> windows::core::Result<(
     IDWriteTextFormat,
     IDWriteTextFormat,
@@ -717,6 +887,7 @@ unsafe fn create_formats(
     IDWriteTextFormat,
 )> {
     let px = |pt: f32| pt * (dpi as f32) / 72.0;
+    let px_zoom = |pt: f32| pt * (dpi as f32) * (font_zoom as f32) / 7200.0;
     let segoe = to_wide("Segoe UI");
     let consolas = to_wide("Consolas");
     let locale = to_wide("id-ID");
@@ -734,8 +905,8 @@ unsafe fn create_formats(
     };
 
     Ok((
-        mk(&segoe, px(10.0), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL)?,
-        mk(&segoe, px(10.0), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_ITALIC)?,
+        mk(&segoe, px_zoom(10.0), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL)?,
+        mk(&segoe, px_zoom(10.0), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_ITALIC)?,
         mk(&segoe, px(10.0), DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL)?,
         mk(&segoe, px(11.0), DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL)?,
         mk(&segoe, px(8.5), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL)?,

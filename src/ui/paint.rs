@@ -11,8 +11,9 @@ use windows_sys::Win32::Foundation::{COLORREF, RECT};
 use windows_sys::Win32::Graphics::Gdi::HDC;
 
 use crate::model::{
-    ChatMessage, ChatSummary, EditTarget, LinkState, MessageKind, MessageStatus, PendingFile,
-    Quote, format_bytes, format_short_time, short_jid,
+    AppearanceConfig, ChatFilter, ChatMessage, ChatSummary, EditTarget, LinkState, MessageKind,
+    MessageStatus, PendingFile, Quote, format_bytes, format_date_divider, format_short_time,
+    local_day_key, short_jid,
 };
 use crate::richtext::{RichText, parse_whatsapp_text};
 use crate::ui::d2d::{D2dRenderer, FrameCanvas, HAlign, TextStyle, VAlign};
@@ -21,6 +22,7 @@ use crate::ui::theme::{Palette, rgb};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiAction {
     SelectChat(usize),
+    SelectFilter(ChatFilter),
     SelectSearchHit(usize),
     ClearSearchHits,
     LoadOlder,
@@ -37,6 +39,18 @@ pub enum UiAction {
     ClickClearPending,
     ClickShowOfflineChats,
     ClickAttachment(usize),
+    ClickQuote(usize),
+    ClickJumpToBottom,
+    ClickThemeMenu,
+    ClickToggleTopmost,
+    ClickToggleSidebar,
+    ClickToggleInChatSearch,
+    ClickInChatPrev,
+    ClickInChatNext,
+    ClickCloseInChatSearch,
+    ClickToggleNewChat,
+    ClickSubmitNewChat,
+    ClickOpenSelfChat,
 }
 
 #[derive(Clone, Copy)]
@@ -57,11 +71,20 @@ pub struct BubbleHit {
     pub msg_index: usize,
 }
 
+#[derive(Clone, Copy)]
+pub struct ChatRowHit {
+    pub rect: RECT,
+    pub chat_index: usize,
+}
+
 #[derive(Default)]
 pub struct FrameLayout {
     pub hits: Vec<HitRegion>,
     pub links: Vec<LinkHit>,
     pub bubbles: Vec<BubbleHit>,
+    pub chat_rows: Vec<ChatRowHit>,
+    /// Scroll offset (`msg_scroll` value from bottom) that centers each message in viewport.
+    pub msg_scroll_targets: Vec<i32>,
     pub sidebar_rect: RECT,
     pub chat_list_rect: RECT,
     pub msg_view_rect: RECT,
@@ -74,13 +97,23 @@ pub struct PaintState<'a> {
     pub height: i32,
     pub dpi: u32,
     pub palette: &'a Palette,
+    pub appearance: &'a AppearanceConfig,
     pub link: &'a LinkState,
     pub show_pairing: bool,
+    pub sidebar_hidden: bool,
+    pub always_on_top: bool,
+    pub chat_filter: ChatFilter,
+    pub new_chat_open: bool,
+    pub inchat_search_open: bool,
+    pub inchat_match_label: &'a str,
+    pub highlight_msg_id: Option<&'a str>,
+    pub unread_below: u32,
     pub chats: &'a [ChatSummary],
     pub active_chat: Option<&'a str>,
     pub messages: &'a [ChatMessage],
     pub has_more_messages: bool,
     pub search_hits: Option<&'a [ChatMessage]>,
+    pub drafts: &'a HashMap<String, String>,
     pub reply_to: Option<&'a Quote>,
     pub edit_target: Option<&'a EditTarget>,
     pub pending_files: &'a [PendingFile],
@@ -115,14 +148,20 @@ pub struct ChildRects {
     pub search_edit: Option<RECT>,
     pub composer_edit: Option<RECT>,
     pub phone_edit: Option<RECT>,
+    pub inchat_edit: Option<RECT>,
+    pub newchat_edit: Option<RECT>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compute_child_rects(
     width: i32,
     height: i32,
     dpi: u32,
     show_pairing: bool,
     has_active_chat: bool,
+    sidebar_hidden: bool,
+    inchat_search_open: bool,
+    new_chat_open: bool,
 ) -> ChildRects {
     let s = |v: i32| scale(v, dpi);
     if show_pairing {
@@ -139,25 +178,65 @@ pub fn compute_child_rects(
                 right: card.left + s(24) + edit_w - s(2),
                 bottom: phone_y + s(27),
             }),
+            inchat_edit: None,
+            newchat_edit: None,
         };
     }
 
-    let sidebar_w = s(276).min((width * 2) / 5).max(s(190));
+    let sidebar_w = if sidebar_hidden {
+        0
+    } else {
+        s(276).min((width * 2) / 5).max(s(190))
+    };
     let header_h = s(48);
-    let search_edit = Some(RECT {
-        left: s(12),
-        top: header_h + s(11),
-        right: sidebar_w - s(12),
-        bottom: header_h + s(32),
-    });
+    let newchat_h = if !sidebar_hidden && new_chat_open {
+        s(38)
+    } else {
+        0
+    };
+
+    let newchat_edit = if !sidebar_hidden && new_chat_open {
+        Some(RECT {
+            left: s(12),
+            top: header_h + s(9),
+            right: (sidebar_w - s(64)).max(s(80)),
+            bottom: header_h + s(30),
+        })
+    } else {
+        None
+    };
+
+    let search_top = header_h + newchat_h;
+    let search_edit = if !sidebar_hidden {
+        Some(RECT {
+            left: s(12),
+            top: search_top + s(11),
+            right: sidebar_w - s(12),
+            bottom: search_top + s(32),
+        })
+    } else {
+        None
+    };
+
+    let pane_x = if sidebar_hidden { 0 } else { sidebar_w + 1 };
+    let inchat_edit = if has_active_chat && inchat_search_open {
+        Some(RECT {
+            left: pane_x + s(14),
+            top: header_h + s(8),
+            right: (width - s(166)).max(pane_x + s(100)),
+            bottom: header_h + s(29),
+        })
+    } else {
+        None
+    };
 
     let composer_h = s(56);
     let send_w = s(76);
     let composer_edit = if has_active_chat {
         Some(RECT {
-            left: sidebar_w + s(14),
+            left: pane_x + s(14),
             top: height - composer_h + s(12),
-            right: (width - send_w - s(24)).max(sidebar_w + s(80)),
+            right: (width - send_w - s(24)).max(pane_x + s(80)),
             bottom: height - s(11),
         })
     } else {
@@ -168,6 +247,8 @@ pub fn compute_child_rects(
         search_edit,
         composer_edit,
         phone_edit: None,
+        inchat_edit,
+        newchat_edit,
     }
 }
 
@@ -181,6 +262,8 @@ pub fn paint_window(
     layout.hits.clear();
     layout.links.clear();
     layout.bubbles.clear();
+    layout.chat_rows.clear();
+    layout.msg_scroll_targets.clear();
     if st.width <= 0 || st.height <= 0 {
         return;
     }
@@ -510,84 +593,208 @@ fn draw_qr(cv: &mut FrameCanvas<'_>, payload: &str, area: RECT, target_size: i32
 fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut FrameLayout) {
     let s = |v: i32| scale(v, st.dpi);
     let p = st.palette;
-    let sidebar_w = s(276).min((st.width * 2) / 5).max(s(190));
+    let sidebar_w = if st.sidebar_hidden {
+        0
+    } else {
+        s(276).min((st.width * 2) / 5).max(s(190))
+    };
     let header_h = s(48);
     let search_band_h = s(42);
+    let filter_band_h = s(30);
 
-    layout.sidebar_rect = RECT {
-        left: 0,
-        top: 0,
-        right: sidebar_w,
-        bottom: st.height,
-    };
-    cv.fill_rect(layout.sidebar_rect, p.sidebar_bg);
-
-    // Sidebar header: status indicator + account label
-    let (dot_color, status_label) = match st.link {
-        LinkState::Connected { me_name, .. } => (p.accent, format!("WhatsLite · {me_name}")),
-        LinkState::Connecting => (p.warning, "WhatsLite · Menghubungkan...".into()),
-        LinkState::Disconnected(_) => (p.warning, "WhatsLite · Offline".into()),
-        LinkState::QrCode(_) | LinkState::PairingCode(_) => {
-            (p.warning, "WhatsLite · Belum Tertaut".into())
-        }
-        LinkState::LoggedOut => (p.danger, "WhatsLite · Terputus".into()),
-    };
-    let dot_r = RECT {
-        left: s(14),
-        top: (header_h - s(10)) / 2,
-        right: s(24),
-        bottom: (header_h + s(10)) / 2,
-    };
-    cv.rounded_card(dot_r, dot_color, dot_color, s(5) as f32);
-    cv.draw_text(
-        &status_label,
-        RECT {
-            left: s(32),
+    if !st.sidebar_hidden {
+        layout.sidebar_rect = RECT {
+            left: 0,
             top: 0,
-            right: sidebar_w - s(10),
-            bottom: header_h,
-        },
-        TextStyle::Semibold,
-        p.text,
-        HAlign::Left,
-        VAlign::Center,
-        false,
-        true,
-    );
-    cv.hline(0, sidebar_w, header_h, p.border);
+            right: sidebar_w,
+            bottom: st.height,
+        };
+        cv.fill_rect(layout.sidebar_rect, p.sidebar_bg);
 
-    // Search box outline
-    let search_frame = RECT {
-        left: s(8),
-        top: header_h + s(6),
-        right: sidebar_w - s(8),
-        bottom: header_h + s(36),
-    };
-    cv.rounded_card(search_frame, p.input_bg, p.border, s(6) as f32);
+        // Sidebar header: status indicator + account label + New Chat (+) & Message Yourself (Saya)
+        let (dot_color, status_label) = match st.link {
+            LinkState::Connected { me_name, .. } => (p.accent, format!("WhatsLite · {me_name}")),
+            LinkState::Connecting => (p.warning, "WhatsLite · Menghubungkan...".into()),
+            LinkState::Disconnected(_) => (p.warning, "WhatsLite · Offline".into()),
+            LinkState::QrCode(_) | LinkState::PairingCode(_) => {
+                (p.warning, "WhatsLite · Belum Tertaut".into())
+            }
+            LinkState::LoggedOut => (p.danger, "WhatsLite · Terputus".into()),
+        };
+        let sb_btn_h = s(24);
+        let sb_btn_y = (header_h - sb_btn_h) / 2;
+        let self_w = s(38);
+        let self_rect = RECT {
+            left: sidebar_w - self_w - s(8),
+            top: sb_btn_y,
+            right: sidebar_w - s(8),
+            bottom: sb_btn_y + sb_btn_h,
+        };
+        draw_button(
+            cv,
+            self_rect,
+            "Saya",
+            p.input_bg,
+            p.text_muted,
+            TextStyle::Small,
+            s(5) as f32,
+        );
+        layout.hits.push(HitRegion {
+            rect: self_rect,
+            action: UiAction::ClickOpenSelfChat,
+        });
 
-    // Chat list / search hits strictly clipped to `chat_list_rect`
-    let list_top = header_h + search_band_h;
-    layout.chat_list_rect = RECT {
-        left: 0,
-        top: list_top,
-        right: sidebar_w,
-        bottom: st.height,
-    };
-    cv.hline(0, sidebar_w, list_top, p.border);
+        let new_w = s(24);
+        let new_rect = RECT {
+            left: self_rect.left - new_w - s(4),
+            top: sb_btn_y,
+            right: self_rect.left - s(4),
+            bottom: sb_btn_y + sb_btn_h,
+        };
+        draw_button(
+            cv,
+            new_rect,
+            "+",
+            if st.new_chat_open { p.accent } else { p.input_bg },
+            if st.new_chat_open { p.accent_text } else { p.text },
+            TextStyle::Semibold,
+            s(5) as f32,
+        );
+        layout.hits.push(HitRegion {
+            rect: new_rect,
+            action: UiAction::ClickToggleNewChat,
+        });
 
-    cv.push_clip(layout.chat_list_rect);
-    if let Some(hits) = st.search_hits {
-        paint_search_hits(cv, st, layout, hits, list_top, sidebar_w);
+        let dot_r = RECT {
+            left: s(12),
+            top: (header_h - s(10)) / 2,
+            right: s(22),
+            bottom: (header_h + s(10)) / 2,
+        };
+        cv.rounded_card(dot_r, dot_color, dot_color, s(5) as f32);
+        cv.draw_text(
+            &status_label,
+            RECT {
+                left: s(28),
+                top: 0,
+                right: new_rect.left - s(6),
+                bottom: header_h,
+            },
+            TextStyle::Semibold,
+            p.text,
+            HAlign::Left,
+            VAlign::Center,
+            false,
+            true,
+        );
+        cv.hline(0, sidebar_w, header_h, p.border);
+
+        // Optional New Chat by Phone bar (Ctrl+N)
+        let mut sb_y = header_h;
+        if st.new_chat_open {
+            let bar_h = s(38);
+            let frame = RECT {
+                left: s(8),
+                top: sb_y + s(5),
+                right: (sidebar_w - s(60)).max(s(84)),
+                bottom: sb_y + s(33),
+            };
+            cv.rounded_card(frame, p.input_bg, p.accent, s(6) as f32);
+            let go_rect = RECT {
+                left: frame.right + s(4),
+                top: sb_y + s(5),
+                right: sidebar_w - s(8),
+                bottom: sb_y + s(33),
+            };
+            draw_button(
+                cv,
+                go_rect,
+                "Buka",
+                p.accent,
+                p.accent_text,
+                TextStyle::Small,
+                s(6) as f32,
+            );
+            layout.hits.push(HitRegion {
+                rect: go_rect,
+                action: UiAction::ClickSubmitNewChat,
+            });
+            sb_y += bar_h;
+        }
+
+        // Search box outline
+        let search_frame = RECT {
+            left: s(8),
+            top: sb_y + s(6),
+            right: sidebar_w - s(8),
+            bottom: sb_y + s(36),
+        };
+        cv.rounded_card(search_frame, p.input_bg, p.border, s(6) as f32);
+        sb_y += search_band_h;
+
+        // Quick chat filter chips: Semua / Belum / Grup / Arsip
+        let chips = [
+            ("Semua", ChatFilter::All),
+            ("Belum", ChatFilter::Unread),
+            ("Grup", ChatFilter::Groups),
+            ("Arsip", ChatFilter::Archived),
+        ];
+        let pad = s(8);
+        let chip_gap = s(4);
+        let avail_w = (sidebar_w - pad * 2 - chip_gap * 3).max(s(120));
+        let chip_w = avail_w / 4;
+        for (i, (label, flt)) in chips.iter().enumerate() {
+            let x = pad + (i as i32) * (chip_w + chip_gap);
+            let r = RECT {
+                left: x,
+                top: sb_y + s(3),
+                right: if i == 3 { sidebar_w - pad } else { x + chip_w },
+                bottom: sb_y + filter_band_h - s(4),
+            };
+            let active = st.chat_filter == *flt;
+            draw_button(
+                cv,
+                r,
+                label,
+                if active { p.accent } else { p.input_bg },
+                if active { p.accent_text } else { p.text_muted },
+                TextStyle::Small,
+                s(10) as f32,
+            );
+            layout.hits.push(HitRegion {
+                rect: r,
+                action: UiAction::SelectFilter(*flt),
+            });
+        }
+        sb_y += filter_band_h;
+
+        // Chat list / search hits strictly clipped to `chat_list_rect`
+        let list_top = sb_y;
+        layout.chat_list_rect = RECT {
+            left: 0,
+            top: list_top,
+            right: sidebar_w,
+            bottom: st.height,
+        };
+        cv.hline(0, sidebar_w, list_top, p.border);
+
+        cv.push_clip(layout.chat_list_rect);
+        if let Some(hits) = st.search_hits {
+            paint_search_hits(cv, st, layout, hits, list_top, sidebar_w);
+        } else {
+            paint_chat_list(cv, st, layout, list_top, sidebar_w);
+        }
+        cv.pop_clip();
+
+        // Vertical divider
+        cv.vline(sidebar_w, 0, st.height, p.border);
     } else {
-        paint_chat_list(cv, st, layout, list_top, sidebar_w);
+        layout.sidebar_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        layout.chat_list_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     }
-    cv.pop_clip();
-
-    // Vertical divider
-    cv.vline(sidebar_w, 0, st.height, p.border);
 
     // Right conversation pane
-    let pane_x = sidebar_w + 1;
+    let pane_x = if st.sidebar_hidden { 0 } else { sidebar_w + 1 };
     let pane_w = st.width - pane_x;
 
     // Header bar
@@ -602,7 +809,7 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
     );
     cv.hline(pane_x, st.width, header_h, p.border);
 
-    // Header action buttons
+    // Header action buttons (right-to-left)
     let btn_h = s(28);
     let btn_y = (header_h - btn_h) / 2;
     let mut rx = st.width - s(10);
@@ -611,7 +818,7 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         LinkState::Connected { .. } => ("Putus", UiAction::ClickLogout, p.text_muted),
         _ => ("Tautkan QR", UiAction::ClickRelink, p.accent),
     };
-    let auth_w = s(if auth_label.len() > 6 { 84 } else { 54 });
+    let auth_w = s(if auth_label.len() > 6 { 82 } else { 48 });
     let auth_rect = RECT {
         left: rx - auth_w,
         top: btn_y,
@@ -631,9 +838,9 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         rect: auth_rect,
         action: auth_action,
     });
-    rx = auth_rect.left - s(6);
+    rx = auth_rect.left - s(5);
 
-    let tray_w = s(46);
+    let tray_w = s(40);
     let tray_rect = RECT {
         left: rx - tray_w,
         top: btn_y,
@@ -653,10 +860,56 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         rect: tray_rect,
         action: UiAction::ClickTray,
     });
-    rx = tray_rect.left - s(6);
+    rx = tray_rect.left - s(5);
+
+    let theme_w = s(46);
+    let theme_rect = RECT {
+        left: rx - theme_w,
+        top: btn_y,
+        right: rx,
+        bottom: btn_y + btn_h,
+    };
+    draw_button(
+        cv,
+        theme_rect,
+        "Tema",
+        p.input_bg,
+        p.text,
+        TextStyle::Small,
+        s(6) as f32,
+    );
+    layout.hits.push(HitRegion {
+        rect: theme_rect,
+        action: UiAction::ClickThemeMenu,
+    });
+    rx = theme_rect.left - s(5);
+
+    if pane_w >= s(420) {
+        let top_w = s(36);
+        let top_rect = RECT {
+            left: rx - top_w,
+            top: btn_y,
+            right: rx,
+            bottom: btn_y + btn_h,
+        };
+        draw_button(
+            cv,
+            top_rect,
+            "Top",
+            if st.always_on_top { p.accent } else { p.input_bg },
+            if st.always_on_top { p.accent_text } else { p.text_muted },
+            TextStyle::Small,
+            s(6) as f32,
+        );
+        layout.hits.push(HitRegion {
+            rect: top_rect,
+            action: UiAction::ClickToggleTopmost,
+        });
+        rx = top_rect.left - s(5);
+    }
 
     if st.active_chat.is_some() {
-        let attach_w = s(58);
+        let attach_w = s(50);
         let attach_rect = RECT {
             left: rx - attach_w,
             top: btn_y,
@@ -676,8 +929,53 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             rect: attach_rect,
             action: UiAction::ClickAttach,
         });
-        rx = attach_rect.left - s(8);
+        rx = attach_rect.left - s(5);
+
+        let find_w = s(38);
+        let find_rect = RECT {
+            left: rx - find_w,
+            top: btn_y,
+            right: rx,
+            bottom: btn_y + btn_h,
+        };
+        draw_button(
+            cv,
+            find_rect,
+            "Cari",
+            if st.inchat_search_open { p.accent } else { p.input_bg },
+            if st.inchat_search_open { p.accent_text } else { p.text_muted },
+            TextStyle::Small,
+            s(6) as f32,
+        );
+        layout.hits.push(HitRegion {
+            rect: find_rect,
+            action: UiAction::ClickToggleInChatSearch,
+        });
+        rx = find_rect.left - s(8);
     }
+
+    // Left of conversation header: Focus Mode toggle button (« / »)
+    let menu_btn_w = s(28);
+    let menu_btn = RECT {
+        left: pane_x + s(8),
+        top: btn_y,
+        right: pane_x + s(8) + menu_btn_w,
+        bottom: btn_y + btn_h,
+    };
+    draw_button(
+        cv,
+        menu_btn,
+        if st.sidebar_hidden { "»" } else { "«" },
+        p.input_bg,
+        p.text_muted,
+        TextStyle::Semibold,
+        s(6) as f32,
+    );
+    layout.hits.push(HitRegion {
+        rect: menu_btn,
+        action: UiAction::ClickToggleSidebar,
+    });
+    let title_left = menu_btn.right + s(10);
 
     if let Some(active_jid) = st.active_chat {
         let active_summary = st.chats.iter().find(|c| c.jid == active_jid);
@@ -698,7 +996,7 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         cv.draw_text(
             title,
             RECT {
-                left: pane_x + s(14),
+                left: title_left,
                 top: s(5),
                 right: rx,
                 bottom: s(26),
@@ -713,7 +1011,7 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         cv.draw_text(
             &subtitle,
             RECT {
-                left: pane_x + s(14),
+                left: title_left,
                 top: s(26),
                 right: rx,
                 bottom: header_h - s(4),
@@ -735,9 +1033,9 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         );
     } else {
         cv.draw_text(
-            "Pilih percakapan di sebelah kiri (Ctrl+K untuk cari)",
+            "Pilih percakapan di sebelah kiri (Ctrl+K cari · Ctrl+N chat baru)",
             RECT {
-                left: pane_x + s(14),
+                left: title_left,
                 top: 0,
                 right: rx,
                 bottom: header_h,
@@ -751,8 +1049,73 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         );
     }
 
-    // Optional notice banner
+    // Optional In-Chat Search bar (Ctrl+F)
     let mut msg_top = header_h + 1;
+    if st.active_chat.is_some() && st.inchat_search_open {
+        let bar_h = s(36);
+        let bar_rect = RECT {
+            left: pane_x,
+            top: msg_top,
+            right: st.width,
+            bottom: msg_top + bar_h,
+        };
+        cv.fill_rect(bar_rect, p.header_bg);
+        cv.hline(pane_x, st.width, bar_rect.bottom, p.border);
+        let input_r = RECT {
+            left: pane_x + s(10),
+            top: msg_top + s(4),
+            right: (st.width - s(162)).max(pane_x + s(104)),
+            bottom: msg_top + bar_h - s(4),
+        };
+        cv.rounded_card(input_r, p.input_bg, p.accent, s(6) as f32);
+
+        cv.draw_text(
+            st.inchat_match_label,
+            RECT {
+                left: input_r.right + s(6),
+                top: msg_top,
+                right: st.width - s(94),
+                bottom: msg_top + bar_h,
+            },
+            TextStyle::Small,
+            p.text_muted,
+            HAlign::Right,
+            VAlign::Center,
+            false,
+            true,
+        );
+
+        let nav_w = s(24);
+        let nav_y = msg_top + s(6);
+        let nav_b = msg_top + bar_h - s(6);
+        let prev_r = RECT {
+            left: st.width - s(88),
+            top: nav_y,
+            right: st.width - s(88) + nav_w,
+            bottom: nav_b,
+        };
+        let next_r = RECT {
+            left: prev_r.right + s(4),
+            top: nav_y,
+            right: prev_r.right + s(4) + nav_w,
+            bottom: nav_b,
+        };
+        let close_r = RECT {
+            left: next_r.right + s(4),
+            top: nav_y,
+            right: next_r.right + s(4) + nav_w,
+            bottom: nav_b,
+        };
+        draw_button(cv, prev_r, "↑", p.input_bg, p.text, TextStyle::Small, s(5) as f32);
+        draw_button(cv, next_r, "↓", p.input_bg, p.text, TextStyle::Small, s(5) as f32);
+        draw_button(cv, close_r, "×", p.input_bg, p.text_muted, TextStyle::Semibold, s(5) as f32);
+        layout.hits.push(HitRegion { rect: prev_r, action: UiAction::ClickInChatPrev });
+        layout.hits.push(HitRegion { rect: next_r, action: UiAction::ClickInChatNext });
+        layout.hits.push(HitRegion { rect: close_r, action: UiAction::ClickCloseInChatSearch });
+        msg_top += bar_h + 1;
+    }
+
+    // Optional notice banner
     if let Some((text, is_err)) = st.notice {
         let notice_h = s(28);
         let notice_rect = RECT {
@@ -823,8 +1186,15 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
     };
 
     if st.active_chat.is_some() {
-        // Strict clip: bubbles and text can NEVER bleed onto header, banners, or composer.
+        // Strict clip: wallpaper, bubbles, and floating jump button stay inside msg_view_rect.
         cv.push_clip(layout.msg_view_rect);
+        cv.draw_chat_wallpaper(
+            layout.msg_view_rect,
+            st.appearance.wallpaper_kind,
+            st.appearance.wallpaper_path.as_deref(),
+            st.appearance.wallpaper_dim,
+            p,
+        );
         paint_messages(cv, st, layout, pane_x, pane_w, msg_top, msg_bottom);
         cv.pop_clip();
 
@@ -1213,10 +1583,15 @@ fn paint_chat_list(
             );
         }
 
-        let time_str = format_short_time(chat.last_ts);
-        let time_w = s(52);
-        let title_prefix = if chat.is_group { "[G] " } else { "" };
-        let title = format!("{title_prefix}{}", chat.name);
+        let time_str = if chat.muted {
+            format!("🔇 {}", format_short_time(chat.last_ts))
+        } else {
+            format_short_time(chat.last_ts)
+        };
+        let time_w = s(if chat.muted { 68 } else { 52 });
+        let pin_prefix = if chat.pinned { "📌 " } else { "" };
+        let group_prefix = if chat.is_group { "[G] " } else { "" };
+        let title = format!("{pin_prefix}{group_prefix}{}", chat.name);
         cv.draw_text(
             &title,
             RECT {
@@ -1261,15 +1636,22 @@ fn paint_chat_list(
             sidebar_w - s(10)
         };
         let typing_row = st.typing_map.get(&chat.jid);
-        let preview = if let Some(t) = typing_row {
-            t.as_str()
+        let draft_row = st
+            .drafts
+            .get(&chat.jid)
+            .filter(|d| !d.trim().is_empty())
+            .map(|d| format!("[Draft] {}", d.trim()));
+        let (preview_str, preview_color): (&str, COLORREF) = if let Some(t) = typing_row {
+            (t.as_str(), p.accent)
+        } else if let Some(ref d) = draft_row {
+            (d.as_str(), p.warning)
         } else if chat.last_preview.is_empty() {
-            "Belum ada pesan"
+            ("Belum ada pesan", p.text_muted)
         } else {
-            chat.last_preview.as_str()
+            (chat.last_preview.as_str(), p.text_muted)
         };
         cv.draw_text(
-            preview,
+            preview_str,
             RECT {
                 left: s(12),
                 top: y + s(31),
@@ -1277,11 +1659,7 @@ fn paint_chat_list(
                 bottom: y + row_h - s(6),
             },
             TextStyle::Small,
-            if typing_row.is_some() {
-                p.accent
-            } else {
-                p.text_muted
-            },
+            preview_color,
             HAlign::Left,
             VAlign::Center,
             false,
@@ -1320,6 +1698,10 @@ fn paint_chat_list(
             layout.hits.push(HitRegion {
                 rect: hit,
                 action: UiAction::SelectChat(idx),
+            });
+            layout.chat_rows.push(ChatRowHit {
+                rect: hit,
+                chat_index: idx,
             });
         }
     }
@@ -1466,22 +1848,48 @@ fn paint_messages(
     let older_btn_h = if st.has_more_messages { s(36) } else { 0 };
     let is_group = st.active_chat.is_some_and(|j| j.ends_with("@g.us"));
 
+    let date_div_h = s(30);
     let mut measured = Vec::with_capacity(st.messages.len());
+    let mut date_labels: Vec<Option<String>> = Vec::with_capacity(st.messages.len());
+    let mut msg_doc_ys: Vec<i32> = Vec::with_capacity(st.messages.len());
     let mut content_h = s(12) + older_btn_h;
 
     for (idx, msg) in st.messages.iter().enumerate() {
+        let day = local_day_key(msg.ts);
+        let prev_day = if idx > 0 {
+            local_day_key(st.messages[idx - 1].ts)
+        } else {
+            i64::MIN
+        };
+        let label = if day != 0 && (idx == 0 || day != prev_day) {
+            content_h += date_div_h;
+            Some(format_date_divider(msg.ts))
+        } else {
+            None
+        };
+        date_labels.push(label);
+
         let same_prev_sender = idx > 0
+            && date_labels[idx].is_none()
             && !msg.from_me
             && !st.messages[idx - 1].from_me
             && st.messages[idx - 1].sender_jid == msg.sender_jid;
         let show_sender = is_group && !msg.from_me && !same_prev_sender;
         let m = measure_bubble(cv, msg, show_sender, max_bubble_w, inner_pad, st.dpi);
+        msg_doc_ys.push(content_h + m.total_h / 2);
         content_h += m.total_h + gap;
         measured.push(m);
     }
     content_h += s(10);
 
     layout.max_msg_scroll = (content_h - view_h).max(0);
+    // Record exact scroll-from-bottom targets so quote clicks and Ctrl+F center any message cleanly.
+    layout.msg_scroll_targets.clear();
+    for doc_center_y in &msg_doc_ys {
+        let desired_scroll_top = (doc_center_y - view_h / 2).clamp(0, layout.max_msg_scroll);
+        let target_from_bottom = (layout.max_msg_scroll - desired_scroll_top).clamp(0, layout.max_msg_scroll);
+        layout.msg_scroll_targets.push(target_from_bottom);
+    }
     let scroll_from_bottom = st.msg_scroll.clamp(0, layout.max_msg_scroll);
     let scroll_top = (layout.max_msg_scroll - scroll_from_bottom).max(0);
 
@@ -1536,6 +1944,33 @@ fn paint_messages(
     }
 
     for (idx, (msg, m)) in st.messages.iter().zip(measured.iter()).enumerate() {
+        if let Some(date_txt) = &date_labels[idx] {
+            let dy = cursor_y;
+            cursor_y += date_div_h;
+            if dy + date_div_h > top && dy < bottom {
+                let (dw, _) = cv.measure_text(date_txt, TextStyle::Small, s(180), false);
+                let pill_w = (dw + s(22)).clamp(s(76), s(190));
+                let pill_h = s(22);
+                let pill = RECT {
+                    left: pane_x + (pane_w - pill_w) / 2,
+                    top: dy + (date_div_h - pill_h) / 2,
+                    right: pane_x + (pane_w + pill_w) / 2,
+                    bottom: dy + (date_div_h + pill_h) / 2,
+                };
+                cv.rounded_card(pill, p.sidebar_bg, p.border, (pill_h / 2) as f32);
+                cv.draw_text(
+                    date_txt,
+                    pill,
+                    TextStyle::Small,
+                    p.text_muted,
+                    HAlign::Center,
+                    VAlign::Center,
+                    false,
+                    false,
+                );
+            }
+        }
+
         let y = cursor_y;
         cursor_y += m.total_h + gap;
 
@@ -1555,8 +1990,22 @@ fn paint_messages(
             right: bx + m.bubble_w,
             bottom: y + bubble_h,
         };
+        let is_highlighted = st.highlight_msg_id == Some(msg.id.as_str());
         let fill = if msg.from_me { p.bubble_out } else { p.bubble_in };
-        cv.rounded_card(bubble_rect, fill, p.bubble_border, s(8) as f32);
+        let border = if is_highlighted { p.accent } else { p.bubble_border };
+        cv.rounded_card(bubble_rect, fill, border, s(8) as f32);
+        if is_highlighted {
+            cv.fill_rect_alpha(
+                RECT {
+                    left: bubble_rect.left + 2,
+                    top: bubble_rect.top + 2,
+                    right: bubble_rect.right - 2,
+                    bottom: bubble_rect.bottom - 2,
+                },
+                p.accent,
+                0.14,
+            );
+        }
 
         let mut cy = y + s(7);
         let text_left = bx + inner_pad;
@@ -1630,6 +2079,13 @@ fn paint_messages(
                 false,
                 true,
             );
+            let q_hit = clamp_rect_y(q_rect, top, bottom);
+            if q_hit.bottom > q_hit.top {
+                layout.hits.push(HitRegion {
+                    rect: q_hit,
+                    action: UiAction::ClickQuote(idx),
+                });
+            }
             cy += m.quote_h;
         }
 
@@ -1880,6 +2336,38 @@ fn paint_messages(
             });
         }
     }
+
+    // Floating Jump-to-Bottom button (↓) when scrolled up past 120 logical px
+    if scroll_from_bottom > s(120) {
+        let label = if st.unread_below > 0 {
+            format!("↓ {}", st.unread_below)
+        } else {
+            "↓".to_owned()
+        };
+        let btn_h = s(32);
+        let btn_w = if st.unread_below > 0 { s(54) } else { s(34) };
+        let jump_rect = RECT {
+            left: pane_x + pane_w - btn_w - s(16),
+            top: bottom - btn_h - s(12),
+            right: pane_x + pane_w - s(16),
+            bottom: bottom - s(12),
+        };
+        cv.rounded_card(jump_rect, p.sidebar_bg, p.accent, (btn_h / 2) as f32);
+        cv.draw_text(
+            &label,
+            jump_rect,
+            TextStyle::Semibold,
+            p.accent,
+            HAlign::Center,
+            VAlign::Center,
+            false,
+            false,
+        );
+        layout.hits.push(HitRegion {
+            rect: jump_rect,
+            action: UiAction::ClickJumpToBottom,
+        });
+    }
 }
 
 fn measure_bubble(
@@ -2007,7 +2495,7 @@ mod tests {
         assert_eq!(scale(100, 96), 100);
         assert_eq!(scale(100, 144), 150);
 
-        let main = compute_child_rects(980, 660, 96, false, true);
+        let main = compute_child_rects(980, 660, 96, false, true, false, false, false);
         let search = main.search_edit.unwrap();
         let composer = main.composer_edit.unwrap();
         assert!(main.phone_edit.is_none());
@@ -2015,7 +2503,11 @@ mod tests {
         assert!(composer.left > search.right);
         assert!(composer.right < 980 && composer.bottom < 660);
 
-        let pair = compute_child_rects(980, 660, 96, true, false);
+        let focus = compute_child_rects(980, 660, 96, false, true, true, true, false);
+        assert!(focus.search_edit.is_none());
+        assert!(focus.inchat_edit.is_some());
+
+        let pair = compute_child_rects(980, 660, 96, true, false, false, false, false);
         assert!(pair.search_edit.is_none());
         assert!(pair.composer_edit.is_none());
         let phone = pair.phone_edit.unwrap();

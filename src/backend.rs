@@ -34,8 +34,9 @@ use whatsapp_rust::waproto::protobuf::Message as _;
 use whatsapp_rust::RevokeType;
 
 use crate::model::{
-    BackendCmd, ChatMessage, ChatSummary, LinkState, MAX_DOWNLOAD_BYTES, MediaMeta, MessageKind,
-    MessageStatus, PAGE_SIZE, Quote, TypingActivity, UiEvent, now_unix, short_jid,
+    BackendCmd, ChatFilter, ChatMessage, ChatSummary, LinkState, MAX_DOWNLOAD_BYTES, MediaMeta,
+    MessageKind, MessageStatus, PAGE_SIZE, Quote, TypingActivity, UiEvent, normalize_phone_to_jid,
+    now_unix, short_jid,
 };
 use crate::safety;
 use crate::storage::Archive;
@@ -139,6 +140,8 @@ struct Worker {
     connected: bool,
     logged_out: bool,
     contacts_syncing: bool,
+    current_query: String,
+    current_filter: ChatFilter,
 }
 
 enum InternalMsg {
@@ -226,6 +229,8 @@ impl Worker {
             connected: false,
             logged_out: false,
             contacts_syncing: false,
+            current_query: String::new(),
+            current_filter: ChatFilter::All,
         }
     }
 
@@ -250,7 +255,9 @@ impl Worker {
                 }
                 self.me_jid = db.get_meta("me_jid").ok().flatten().unwrap_or_default();
                 self.me_name = db.get_meta("me_name").ok().flatten().unwrap_or_default();
+                let appearance = db.load_appearance();
                 self.archive = Some(db);
+                self.emit(UiEvent::AppearanceLoaded(appearance));
             }
             Err(err) => {
                 self.emit(UiEvent::Error(format!("Gagal membuka arsip lokal: {err}")));
@@ -259,7 +266,7 @@ impl Worker {
         }
 
         // Offline-first: immediately load local chats before network connects.
-        self.emit_chats("");
+        self.emit_chats_current();
 
         if self.demo {
             self.connected = true;
@@ -376,8 +383,10 @@ impl Worker {
 
     async fn handle_cmd(&mut self, cmd: BackendCmd) {
         match cmd {
-            BackendCmd::LoadChats { query } => {
-                self.emit_chats(&query);
+            BackendCmd::LoadChats { query, filter } => {
+                self.current_query = query;
+                self.current_filter = filter;
+                self.emit_chats_current();
             }
             BackendCmd::LoadMessages {
                 chat_jid,
@@ -485,7 +494,7 @@ impl Worker {
                 if let Some(db) = &self.archive {
                     let _ = db.mark_chat_read(&chat_jid);
                 }
-                self.emit_chats("");
+                self.emit_chats_current();
                 if !self.demo
                     && self.connected
                     && let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>())
@@ -511,6 +520,130 @@ impl Worker {
                                 .await;
                         });
                     }
+                }
+            }
+            BackendCmd::SetChatPin { chat_jid, pinned } => {
+                if let Some(db) = &self.archive {
+                    let _ = db.set_chat_pin(&chat_jid, pinned);
+                }
+                self.emit_chats_current();
+                if !self.demo
+                    && self.connected
+                    && let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>())
+                {
+                    tokio::spawn(async move {
+                        let _ = if pinned {
+                            client.chat_actions().pin_chat(&jid).await
+                        } else {
+                            client.chat_actions().unpin_chat(&jid).await
+                        };
+                    });
+                }
+            }
+            BackendCmd::SetChatArchive { chat_jid, archived } => {
+                if let Some(db) = &self.archive {
+                    let _ = db.set_chat_archive(&chat_jid, archived);
+                }
+                self.emit_chats_current();
+                if !self.demo
+                    && self.connected
+                    && let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>())
+                {
+                    tokio::spawn(async move {
+                        let _ = if archived {
+                            client.chat_actions().archive_chat(&jid, None).await
+                        } else {
+                            client.chat_actions().unarchive_chat(&jid, None).await
+                        };
+                    });
+                }
+            }
+            BackendCmd::SetChatMute { chat_jid, muted } => {
+                if let Some(db) = &self.archive {
+                    let _ = db.set_chat_mute(&chat_jid, muted);
+                }
+                self.emit_chats_current();
+                if !self.demo
+                    && self.connected
+                    && let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>())
+                {
+                    tokio::spawn(async move {
+                        let _ = if muted {
+                            client.chat_actions().mute_chat(&jid).await
+                        } else {
+                            client.chat_actions().unmute_chat(&jid).await
+                        };
+                    });
+                }
+            }
+            BackendCmd::SetChatUnread { chat_jid, unread } => {
+                if let Some(db) = &self.archive {
+                    let _ = db.set_chat_unread(&chat_jid, unread);
+                }
+                self.emit_chats_current();
+                if !self.demo
+                    && self.connected
+                    && let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>())
+                {
+                    tokio::spawn(async move {
+                        let _ = client
+                            .chat_actions()
+                            .mark_chat_as_read(&jid, !unread, None)
+                            .await;
+                    });
+                }
+            }
+            BackendCmd::StartChatByPhone { phone } => {
+                let Some(jid) = normalize_phone_to_jid(&phone) else {
+                    self.emit(UiEvent::Error(
+                        "Nomor tidak valid. Contoh: 081234567890 atau +6281234567890.".into(),
+                    ));
+                    return;
+                };
+                if let Some(db) = &self.archive {
+                    let _ = db.ensure_chat_exists(&jid, "");
+                }
+                self.current_filter = ChatFilter::All;
+                self.current_query.clear();
+                self.emit_chats_current();
+                self.emit(UiEvent::OpenChatRequested(jid));
+            }
+            BackendCmd::OpenSelfChat => {
+                let self_jid = if self.demo {
+                    "62811100003@s.whatsapp.net".to_owned()
+                } else if !self.me_jid.is_empty() {
+                    self.canonical_jid(&self.me_jid)
+                } else {
+                    self.emit(UiEvent::Error(
+                        "Tautkan WhatsApp terlebih dahulu untuk membuka Pesan ke Diri Sendiri."
+                            .into(),
+                    ));
+                    return;
+                };
+                if let Some(db) = &self.archive {
+                    let label = if self.demo {
+                        "Catatan Pribadi"
+                    } else {
+                        "Catatan Saya (Anda)"
+                    };
+                    let _ = db.ensure_chat_exists(&self_jid, label);
+                }
+                self.current_filter = ChatFilter::All;
+                self.current_query.clear();
+                self.emit_chats_current();
+                self.emit(UiEvent::OpenChatRequested(self_jid));
+            }
+            BackendCmd::SaveAppearance(cfg) => {
+                if let Some(db) = &self.archive {
+                    let _ = db.save_appearance(&cfg);
+                }
+            }
+            BackendCmd::ReconnectIfNeeded => {
+                if !self.demo && !self.connected && !self.logged_out {
+                    self.emit(UiEvent::StatusNotice(
+                        "Menghubungkan ulang setelah perangkat bangun...".into(),
+                    ));
+                    self.start_whatsapp(false).await;
                 }
             }
             BackendCmd::PairWithPhone { phone } => {
@@ -788,8 +921,40 @@ impl Worker {
                         chat_jid,
                         msg_id: upd.message_id.clone(),
                     });
-                    self.emit_chats("");
+                    self.emit_chats_current();
                 }
+            }
+            E::PinUpdate(upd) => {
+                let chat_jid = self.canonical_jid(&upd.jid.to_non_ad_string());
+                let pinned = upd.action.pinned.unwrap_or(false);
+                if let Some(db) = &self.archive {
+                    let _ = db.set_chat_pin(&chat_jid, pinned);
+                }
+                self.emit_chats_current();
+            }
+            E::ArchiveUpdate(upd) => {
+                let chat_jid = self.canonical_jid(&upd.jid.to_non_ad_string());
+                let archived = upd.action.archived.unwrap_or(false);
+                if let Some(db) = &self.archive {
+                    let _ = db.set_chat_archive(&chat_jid, archived);
+                }
+                self.emit_chats_current();
+            }
+            E::MuteUpdate(upd) => {
+                let chat_jid = self.canonical_jid(&upd.jid.to_non_ad_string());
+                let muted = upd.action.muted.unwrap_or(false);
+                if let Some(db) = &self.archive {
+                    let _ = db.set_chat_mute(&chat_jid, muted);
+                }
+                self.emit_chats_current();
+            }
+            E::MarkChatAsReadUpdate(upd) => {
+                let chat_jid = self.canonical_jid(&upd.jid.to_non_ad_string());
+                let is_read = upd.action.read.unwrap_or(true);
+                if let Some(db) = &self.archive {
+                    let _ = db.set_chat_unread(&chat_jid, !is_read);
+                }
+                self.emit_chats_current();
             }
             E::HistorySync(lazy) => {
                 let compressed = lazy.compressed_bytes().clone();
@@ -993,6 +1158,9 @@ impl Worker {
                                     last_ts: 0,
                                     last_preview: String::new(),
                                     unread: chat.unread,
+                                    pinned: false,
+                                    archived: false,
+                                    muted: false,
                                 });
                             }
                             for (msg, raw) in &chat.messages {
@@ -1276,6 +1444,10 @@ impl Worker {
                 activity: TypingActivity::Idle,
             });
         }
+        let muted = self
+            .archive
+            .as_ref()
+            .is_some_and(|db| db.is_chat_muted(&chat_jid));
         let chat_name = self
             .archive
             .as_ref()
@@ -1285,7 +1457,7 @@ impl Worker {
             chat_jid,
             chat_name,
             message: msg,
-            notify: !from_me,
+            notify: !from_me && !muted,
         });
     }
 
@@ -1802,12 +1974,16 @@ impl Worker {
         });
     }
 
-    fn emit_chats(&self, query: &str) {
+    fn emit_chats_current(&self) {
         if let Some(db) = &self.archive
-            && let Ok(chats) = db.list_chats(query, 200)
+            && let Ok(chats) = db.list_chats(&self.current_query, self.current_filter, 200)
         {
             self.emit(UiEvent::ChatsLoaded(chats));
         }
+    }
+
+    fn emit_chats(&self, _query: &str) {
+        self.emit_chats_current();
     }
 
     fn reload_chat_tail(&self, chat_jid: &str) {

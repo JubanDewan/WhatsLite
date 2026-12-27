@@ -11,16 +11,20 @@ use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
-    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW, GetOpenFileNameW, OFN_ALLOWMULTISELECT,
+    OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Shell::{
     DragFinish, DragQueryFileW, DragQueryPoint, HDROP, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW, SW_SHOWNORMAL,
+    FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, IDYES, MB_ICONQUESTION, MB_YESNO,
+    MessageBoxW, SW_SHOWNORMAL,
 };
 
 use crate::model::{PendingFile, format_bytes, now_unix};
@@ -231,6 +235,89 @@ pub fn build_pending_files(paths: Vec<PathBuf>, cleanup_on_cancel: bool) -> Vec<
             })
         })
         .collect()
+}
+
+/// Opens a single-image native Windows picker for selecting a custom chat wallpaper.
+pub fn pick_wallpaper_image(hwnd: HWND) -> Option<PathBuf> {
+    let mut file_buf = vec![0u16; 4096];
+    let filter: Vec<u16> =
+        "Gambar Wallpaper (*.jpg;*.png;*.webp;*.bmp)\0*.jpg;*.jpeg;*.png;*.webp;*.bmp\0Semua File (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let title = to_wide("Pilih Gambar Wallpaper Area Chat");
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+    (len > 0).then(|| PathBuf::from(String::from_utf16_lossy(&file_buf[..len])))
+}
+
+/// Opens the native Windows Color Picker (`ChooseColorW`) and returns the chosen `0x00RRGGBB`.
+pub fn pick_custom_color(hwnd: HWND, initial_rrggbb: u32) -> Option<u32> {
+    let r = (initial_rrggbb >> 16) & 0xFF;
+    let g = (initial_rrggbb >> 8) & 0xFF;
+    let b = initial_rrggbb & 0xFF;
+    let mut custom = [
+        0x0084_A800u32, // Emerald
+        0x00E9_7D2B,    // Ocean Blue
+        0x00A7_9A0E,    // Teal
+        0x00F1_6663,    // Indigo
+        0x0006_77D9,    // Amber
+        0x0048_1DE1,    // Rose
+        0x008B_7464,    // Slate
+        0x00FF_FFFF,
+        0x00FF_FFFF,
+        0x00FF_FFFF,
+        0x00FF_FFFF,
+        0x00FF_FFFF,
+        0x00FF_FFFF,
+        0x00FF_FFFF,
+        0x00FF_FFFF,
+        0x00FF_FFFF,
+    ];
+    let mut cc: CHOOSECOLORW = unsafe { std::mem::zeroed() };
+    cc.lStructSize = size_of::<CHOOSECOLORW>() as u32;
+    cc.hwndOwner = hwnd;
+    cc.rgbResult = r | (g << 8) | (b << 16);
+    cc.lpCustColors = custom.as_mut_ptr();
+    cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+    if unsafe { ChooseColorW(&mut cc) } == 0 {
+        return None;
+    }
+    let cr = cc.rgbResult & 0xFF;
+    let cg = (cc.rgbResult >> 8) & 0xFF;
+    let cb = (cc.rgbResult >> 16) & 0xFF;
+    Some((cr << 16) | (cg << 8) | cb)
+}
+
+/// Gently flashes the Windows taskbar button when an unmuted message arrives in the background.
+pub fn flash_taskbar_once(hwnd: HWND) {
+    let mut info = FLASHWINFO {
+        cbSize: size_of::<FLASHWINFO>() as u32,
+        hwnd,
+        dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+        uCount: 2,
+        dwTimeout: 0,
+    };
+    unsafe {
+        FlashWindowEx(&mut info);
+    }
+}
+
+/// Hints Windows to trim unused pages from the process working set when minimized to System Tray,
+/// dropping idle background RAM down to ~3-6 MB.
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 }
 
 /// Opens an external HTTP/HTTPS URL in the user's default browser only after strict validation.

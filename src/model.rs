@@ -114,6 +114,96 @@ pub struct MediaMeta {
     pub has_download_key: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ChatFilter {
+    #[default]
+    All,
+    Unread,
+    Groups,
+    Archived,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    #[default]
+    Auto,
+    Dark,
+    Light,
+    Oled,
+}
+
+impl ThemeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::Oled => "oled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "dark" => Self::Dark,
+            "light" => Self::Light,
+            "oled" => Self::Oled,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WallpaperKind {
+    #[default]
+    Solid,
+    Pattern,
+    Image,
+}
+
+impl WallpaperKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Pattern => "pattern",
+            Self::Image => "image",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "pattern" => Self::Pattern,
+            "image" => Self::Image,
+            _ => Self::Solid,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppearanceConfig {
+    pub theme_mode: ThemeMode,
+    /// Optional custom accent packed as `0x00RRGGBB` (`None` = default WhatsApp emerald).
+    pub accent_rgb: Option<u32>,
+    pub wallpaper_kind: WallpaperKind,
+    pub wallpaper_path: Option<PathBuf>,
+    /// Dimmer overlay strength (20, 40, 60, or 80%) over wallpaper for readable contrast.
+    pub wallpaper_dim: u8,
+    /// Font zoom percentage (`80..=150`, default `100`).
+    pub font_zoom: u8,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            theme_mode: ThemeMode::Auto,
+            accent_rgb: None,
+            wallpaper_kind: WallpaperKind::Solid,
+            wallpaper_path: None,
+            wallpaper_dim: 40,
+            font_zoom: 100,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatSummary {
     pub jid: String,
@@ -122,6 +212,9 @@ pub struct ChatSummary {
     pub last_ts: i64,
     pub last_preview: String,
     pub unread: u32,
+    pub pinned: bool,
+    pub archived: bool,
+    pub muted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +240,7 @@ pub struct ChatMessage {
 pub enum BackendCmd {
     LoadChats {
         query: String,
+        filter: ChatFilter,
     },
     LoadMessages {
         chat_jid: String,
@@ -201,6 +295,28 @@ pub enum BackendCmd {
     MarkRead {
         chat_jid: String,
     },
+    SetChatPin {
+        chat_jid: String,
+        pinned: bool,
+    },
+    SetChatArchive {
+        chat_jid: String,
+        archived: bool,
+    },
+    SetChatMute {
+        chat_jid: String,
+        muted: bool,
+    },
+    SetChatUnread {
+        chat_jid: String,
+        unread: bool,
+    },
+    StartChatByPhone {
+        phone: String,
+    },
+    OpenSelfChat,
+    SaveAppearance(AppearanceConfig),
+    ReconnectIfNeeded,
     PairWithPhone {
         phone: String,
     },
@@ -262,6 +378,8 @@ pub enum UiEvent {
         activity: TypingActivity,
     },
     ContactsUpdated,
+    AppearanceLoaded(AppearanceConfig),
+    OpenChatRequested(String),
     StatusNotice(String),
     Error(String),
 }
@@ -370,6 +488,64 @@ fn local_utc_offset_secs() -> i64 {
     0
 }
 
+/// Returns the local civil day number (days since Unix epoch in local timezone)
+/// for inserting date dividers between consecutive messages.
+pub fn local_day_key(ts: i64) -> i64 {
+    if ts <= 0 {
+        return 0;
+    }
+    ts.saturating_add(local_utc_offset_secs()).div_euclid(86_400)
+}
+
+/// Formats a Unix timestamp as an Indonesian date divider (`Hari ini`, `Kemarin`, or `27 Des 2026`).
+pub fn format_date_divider(ts: i64) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    let msg_day = local_day_key(ts);
+    let today = local_day_key(now_unix());
+    if msg_day == today {
+        return "Hari ini".into();
+    }
+    if msg_day == today - 1 {
+        return "Kemarin".into();
+    }
+    let (year, month, day) = civil_from_days(msg_day);
+    let month_name = match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "Mei",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Agu",
+        9 => "Sep",
+        10 => "Okt",
+        11 => "Nov",
+        12 => "Des",
+        _ => "",
+    };
+    format!("{day} {month_name} {year}")
+}
+
+/// Normalizes a human-entered phone number (e.g. `0812-3456-7890` or `+62 812...`) into a WhatsApp JID.
+pub fn normalize_phone_to_jid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_plus = trimmed.starts_with('+');
+    let mut digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    if !has_plus && digits.starts_with('0') && digits.len() >= 9 {
+        digits = format!("62{}", &digits[1..]);
+    }
+    if digits.len() < 8 || digits.len() > 16 {
+        return None;
+    }
+    Some(format!("{digits}@s.whatsapp.net"))
+}
+
 /// Formats a byte size human-readably (`12 KB`, `3.4 MB`).
 pub fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
@@ -414,5 +590,30 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2 KB");
         assert_eq!(format_bytes(2_621_440), "2.5 MB");
+    }
+
+    #[test]
+    fn phone_normalizer_handles_local_and_international_numbers() {
+        assert_eq!(
+            normalize_phone_to_jid("0812-3456-7890").as_deref(),
+            Some("6281234567890@s.whatsapp.net")
+        );
+        assert_eq!(
+            normalize_phone_to_jid("+62 811 2233 4455").as_deref(),
+            Some("6281122334455@s.whatsapp.net")
+        );
+        assert_eq!(
+            normalize_phone_to_jid("12025550199").as_deref(),
+            Some("12025550199@s.whatsapp.net")
+        );
+        assert!(normalize_phone_to_jid("123").is_none());
+    }
+
+    #[test]
+    fn date_divider_formats_today_yesterday_and_past_dates() {
+        let now = now_unix();
+        assert_eq!(format_date_divider(now), "Hari ini");
+        assert_eq!(format_date_divider(now - 86_400), "Kemarin");
+        assert_eq!(format_date_divider(1_767_225_600), "1 Jan 2026");
     }
 }

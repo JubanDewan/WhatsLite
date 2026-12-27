@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::model::{ChatMessage, ChatSummary, MediaMeta, MessageKind, MessageStatus, Quote};
+use crate::model::{
+    AppearanceConfig, ChatFilter, ChatMessage, ChatSummary, MediaMeta, MessageKind, MessageStatus,
+    Quote, ThemeMode, WallpaperKind,
+};
 
 pub struct Archive {
     conn: Connection,
@@ -59,7 +62,10 @@ impl Archive {
                  is_group     INTEGER NOT NULL DEFAULT 0,
                  last_ts      INTEGER NOT NULL DEFAULT 0,
                  last_preview TEXT NOT NULL DEFAULT '',
-                 unread       INTEGER NOT NULL DEFAULT 0
+                 unread       INTEGER NOT NULL DEFAULT 0,
+                 pinned       INTEGER NOT NULL DEFAULT 0,
+                 archived     INTEGER NOT NULL DEFAULT 0,
+                 muted        INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS idx_chats_order ON chats(last_ts DESC);
 
@@ -141,6 +147,33 @@ impl Archive {
                 [],
             )?;
         }
+
+        // Migrate older archives for chat pin, archive, and mute flags.
+        let mut chat_cols = Vec::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(chats)")?;
+            for row in stmt.query_map([], |r| r.get::<_, String>(1))? {
+                chat_cols.push(row?);
+            }
+        }
+        if !chat_cols.iter().any(|c| c == "pinned") {
+            conn.execute(
+                "ALTER TABLE chats ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !chat_cols.iter().any(|c| c == "archived") {
+            conn.execute(
+                "ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !chat_cols.iter().any(|c| c == "muted") {
+            conn.execute(
+                "ALTER TABLE chats ADD COLUMN muted INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(Self { conn })
     }
 
@@ -193,7 +226,7 @@ impl Archive {
         if let Some(lid_chat) = self
             .conn
             .query_row(
-                "SELECT jid, name, is_group, last_ts, last_preview, unread FROM chats WHERE jid = ?1",
+                "SELECT jid, name, is_group, last_ts, last_preview, unread, pinned, archived, muted FROM chats WHERE jid = ?1",
                 params![lid],
                 row_to_chat,
             )
@@ -327,8 +360,8 @@ impl Archive {
 
     pub fn upsert_chat(&self, chat: &ChatSummary) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO chats(jid, name, is_group, last_ts, last_preview, unread)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO chats(jid, name, is_group, last_ts, last_preview, unread, pinned, archived, muted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(jid) DO UPDATE SET
                name = CASE
                    WHEN chats.is_group = 1 AND excluded.name != '' AND excluded.name NOT LIKE '+%' THEN excluded.name
@@ -338,16 +371,155 @@ impl Archive {
                is_group = MAX(chats.is_group, excluded.is_group),
                last_ts = MAX(chats.last_ts, excluded.last_ts),
                last_preview = CASE WHEN excluded.last_ts >= chats.last_ts AND excluded.last_preview != '' THEN excluded.last_preview ELSE chats.last_preview END,
-               unread = CASE WHEN excluded.unread > chats.unread THEN excluded.unread ELSE chats.unread END",
+               unread = CASE WHEN excluded.unread > chats.unread THEN excluded.unread ELSE chats.unread END,
+               pinned = MAX(chats.pinned, excluded.pinned),
+               archived = MAX(chats.archived, excluded.archived),
+               muted = MAX(chats.muted, excluded.muted)",
             params![
                 chat.jid,
                 chat.name,
                 i32::from(chat.is_group),
                 chat.last_ts,
                 chat.last_preview,
-                chat.unread
+                chat.unread,
+                i32::from(chat.pinned),
+                i32::from(chat.archived),
+                i32::from(chat.muted),
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn ensure_chat_exists(&self, jid: &str, name: &str) -> Result<()> {
+        let display = if name.trim().is_empty() {
+            self.contact_name(jid)
+                .unwrap_or_else(|| crate::model::short_jid(jid))
+        } else {
+            name.trim().to_owned()
+        };
+        let is_group = jid.ends_with("@g.us");
+        self.conn.execute(
+            "INSERT INTO chats(jid, name, is_group, last_ts, last_preview, unread)
+             VALUES (?1, ?2, ?3, ?4, '', 0)
+             ON CONFLICT(jid) DO UPDATE SET archived = 0",
+            params![jid, display, i32::from(is_group), crate::model::now_unix()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_pin(&self, chat_jid: &str, pinned: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET pinned = ?2 WHERE jid = ?1",
+            params![chat_jid, i32::from(pinned)],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_archive(&self, chat_jid: &str, archived: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET archived = ?2, pinned = CASE WHEN ?2 = 1 THEN 0 ELSE pinned END WHERE jid = ?1",
+            params![chat_jid, i32::from(archived)],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_mute(&self, chat_jid: &str, muted: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET muted = ?2 WHERE jid = ?1",
+            params![chat_jid, i32::from(muted)],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_unread(&self, chat_jid: &str, unread: bool) -> Result<()> {
+        if unread {
+            self.conn.execute(
+                "UPDATE chats SET unread = MAX(unread, 1) WHERE jid = ?1",
+                params![chat_jid],
+            )?;
+        } else {
+            self.conn.execute("UPDATE chats SET unread = 0 WHERE jid = ?1", params![chat_jid])?;
+        }
+        Ok(())
+    }
+
+    pub fn is_chat_muted(&self, chat_jid: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT muted FROM chats WHERE jid = ?1",
+                params![chat_jid],
+                |r| r.get::<_, i32>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some_and(|v| v != 0)
+    }
+
+    pub fn load_appearance(&self) -> AppearanceConfig {
+        let theme_mode = self
+            .get_meta("ui_theme_mode")
+            .ok()
+            .flatten()
+            .map(|s| ThemeMode::parse(&s))
+            .unwrap_or_default();
+        let accent_rgb = self
+            .get_meta("ui_accent_rgb")
+            .ok()
+            .flatten()
+            .and_then(|s| u32::from_str_radix(s.trim(), 16).ok());
+        let wallpaper_kind = self
+            .get_meta("ui_wallpaper_kind")
+            .ok()
+            .flatten()
+            .map(|s| WallpaperKind::parse(&s))
+            .unwrap_or_default();
+        let wallpaper_path = self
+            .get_meta("ui_wallpaper_path")
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let wallpaper_dim = self
+            .get_meta("ui_wallpaper_dim")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u8>().ok())
+            .map(|v| v.clamp(10, 85))
+            .unwrap_or(40);
+        let font_zoom = self
+            .get_meta("ui_font_zoom")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u8>().ok())
+            .map(|v| v.clamp(80, 150))
+            .unwrap_or(100);
+        AppearanceConfig {
+            theme_mode,
+            accent_rgb,
+            wallpaper_kind,
+            wallpaper_path,
+            wallpaper_dim,
+            font_zoom,
+        }
+    }
+
+    pub fn save_appearance(&self, cfg: &AppearanceConfig) -> Result<()> {
+        self.set_meta("ui_theme_mode", cfg.theme_mode.as_str())?;
+        let accent_str = cfg
+            .accent_rgb
+            .map(|c| format!("{c:06X}"))
+            .unwrap_or_default();
+        self.set_meta("ui_accent_rgb", &accent_str)?;
+        self.set_meta("ui_wallpaper_kind", cfg.wallpaper_kind.as_str())?;
+        let wp_path = cfg
+            .wallpaper_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.set_meta("ui_wallpaper_path", &wp_path)?;
+        self.set_meta("ui_wallpaper_dim", &cfg.wallpaper_dim.to_string())?;
+        self.set_meta("ui_font_zoom", &cfg.font_zoom.to_string())?;
         Ok(())
     }
 
@@ -645,11 +817,23 @@ impl Archive {
         Ok(())
     }
 
-    /// Lists chats with live WhatsApp contact name resolution (`saved_name` > `push_name` > chat fallback).
-    pub fn list_chats(&self, query: &str, limit: usize) -> Result<Vec<ChatSummary>> {
+    /// Lists chats with live WhatsApp contact name resolution (`saved_name` > `push_name` > chat fallback),
+    /// pinned chats always first, filtered by `ChatFilter`.
+    pub fn list_chats(
+        &self,
+        query: &str,
+        filter: ChatFilter,
+        limit: usize,
+    ) -> Result<Vec<ChatSummary>> {
         let q = query.trim();
         let mut out = Vec::new();
-        let base_sql =
+        let filter_clause = match filter {
+            ChatFilter::All => "ch.archived = 0",
+            ChatFilter::Unread => "ch.archived = 0 AND ch.unread > 0",
+            ChatFilter::Groups => "ch.archived = 0 AND ch.is_group = 1",
+            ChatFilter::Archived => "ch.archived = 1",
+        };
+        let base_sql = format!(
             "SELECT ch.jid,
                     CASE
                         WHEN ch.is_group = 1 THEN ch.name
@@ -659,14 +843,17 @@ impl Archive {
                             THEN COALESCE(NULLIF(c_res.push_name, ''), NULLIF(c_raw.push_name, ''))
                         ELSE ch.name
                     END AS resolved_name,
-                    ch.is_group, ch.last_ts, ch.last_preview, ch.unread
+                    ch.is_group, ch.last_ts, ch.last_preview, ch.unread,
+                    ch.pinned, ch.archived, ch.muted
              FROM chats ch
              LEFT JOIN lid_map lm ON lm.lid = ch.jid
              LEFT JOIN contacts c_res ON c_res.jid = lm.pn
-             LEFT JOIN contacts c_raw ON c_raw.jid = ch.jid";
+             LEFT JOIN contacts c_raw ON c_raw.jid = ch.jid
+             WHERE {filter_clause}"
+        );
 
         if q.is_empty() {
-            let sql = format!("{base_sql} ORDER BY ch.last_ts DESC LIMIT ?1");
+            let sql = format!("{base_sql} ORDER BY ch.pinned DESC, ch.last_ts DESC LIMIT ?1");
             let mut stmt = self.conn.prepare(&sql)?;
             for row in stmt.query_map(params![limit as i64], row_to_chat)? {
                 out.push(row?);
@@ -676,7 +863,7 @@ impl Archive {
             let sql = format!(
                 "SELECT * FROM ({base_sql})
                  WHERE resolved_name LIKE ?1 OR jid LIKE ?1 OR last_preview LIKE ?1
-                 ORDER BY last_ts DESC
+                 ORDER BY pinned DESC, last_ts DESC
                  LIMIT ?2"
             );
             let mut stmt = self.conn.prepare(&sql)?;
@@ -801,19 +988,19 @@ impl Archive {
 
     /// Seeds lightweight offline demo data for testing UI, keyboard shortcuts, and RAM without login.
     pub fn seed_demo_data(&mut self) -> Result<()> {
-        let existing = self.list_chats("", 1)?;
+        let existing = self.list_chats("", ChatFilter::All, 1)?;
         if !existing.is_empty() {
             return Ok(());
         }
         let now = crate::model::now_unix();
         self.in_transaction(|db| {
             let chats = [
-                ("62811100001@s.whatsapp.net", "Budi Santoso", false),
-                ("120363000099@g.us", "Tim Produk Ringan 🚀", true),
-                ("62811100002@s.whatsapp.net", "Siti Rahma", false),
-                ("62811100003@s.whatsapp.net", "Catatan Pribadi", false),
+                ("62811100001@s.whatsapp.net", "Budi Santoso", false, true, false),
+                ("120363000099@g.us", "Tim Produk Ringan 🚀", true, false, false),
+                ("62811100002@s.whatsapp.net", "Siti Rahma", false, false, false),
+                ("62811100003@s.whatsapp.net", "Catatan Pribadi", false, false, true),
             ];
-            for (jid, name, is_group) in chats {
+            for (jid, name, is_group, pinned, muted) in chats {
                 if !is_group {
                     db.upsert_saved_contact(jid, name)?;
                 }
@@ -824,6 +1011,9 @@ impl Archive {
                     last_ts: 0,
                     last_preview: String::new(),
                     unread: 0,
+                    pinned,
+                    archived: false,
+                    muted,
                 })?;
             }
             let samples = [
@@ -833,7 +1023,7 @@ impl Archive {
                     "62811100001@s.whatsapp.net",
                     "Budi Santoso",
                     false,
-                    now - 180,
+                    now - 86_600,
                     MessageKind::Text,
                     "Halo! *WhatsLite* cepat sekali dibuka di laptop RAM 4GB 🔥\nCoba cek _format teks_, ~coret~, `kode`, dan link https://github.com/oxidezap/whatsapp-rust",
                     None,
@@ -1014,6 +1204,9 @@ fn row_to_chat(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSummary> {
         last_ts: row.get(3)?,
         last_preview: row.get(4)?,
         unread: row.get::<_, u32>(5)?,
+        pinned: row.get::<_, i32>(6)? != 0,
+        archived: row.get::<_, i32>(7)? != 0,
+        muted: row.get::<_, i32>(8)? != 0,
     })
 }
 
@@ -1130,7 +1323,7 @@ mod tests {
         assert_eq!(hits[0].id, "m-42");
 
         db.mark_chat_read(chat).unwrap();
-        let chats = db.list_chats("", 10).unwrap();
+        let chats = db.list_chats("", ChatFilter::All, 10).unwrap();
         assert_eq!(chats[0].unread, 0);
     }
 
@@ -1150,6 +1343,9 @@ mod tests {
             last_ts: 100,
             last_preview: "hi".into(),
             unread: 0,
+            pinned: false,
+            archived: false,
+            muted: false,
         })
         .unwrap();
         db.upsert_saved_contact(pn, "Mas Raka Kantor").unwrap();
@@ -1157,7 +1353,7 @@ mod tests {
         db.upsert_push_name(pn, "Raka New Push").unwrap();
         db.upsert_lid_pair(lid, pn).unwrap();
 
-        let chats = db.list_chats("", 10).unwrap();
+        let chats = db.list_chats("", ChatFilter::All, 10).unwrap();
         assert_eq!(chats[0].name, "Mas Raka Kantor");
 
         // Legacy group row with group JID as sender + LID row in group
@@ -1257,7 +1453,7 @@ mod tests {
 
         // Edit updates body, sets edited flag, and updates chat preview.
         assert!(db.edit_message(chat, "m2", "sudah diedit").unwrap());
-        let chats = db.list_chats("", 10).unwrap();
+        let chats = db.list_chats("", ChatFilter::All, 10).unwrap();
         assert_eq!(chats[0].last_preview, "sudah diedit");
 
         // Revoke marks tombstone and clears body.
@@ -1272,7 +1468,60 @@ mod tests {
         let (msgs2, _) = db.load_messages(chat, None, 10).unwrap();
         assert_eq!(msgs2.len(), 1);
         assert_eq!(msgs2[0].id, "m1");
-        let chats2 = db.list_chats("", 10).unwrap();
+        let chats2 = db.list_chats("", ChatFilter::All, 10).unwrap();
         assert_eq!(chats2[0].last_preview, "awal");
+    }
+
+    #[test]
+    fn pin_archive_mute_filters_and_appearance_persist() {
+        let db = Archive::open_in_memory().unwrap();
+        for (jid, name, is_group, ts) in [
+            ("1@s.whatsapp.net", "Satu", false, 100),
+            ("2@g.us", "Grup Dua", true, 200),
+            ("3@s.whatsapp.net", "Tiga", false, 300),
+        ] {
+            db.upsert_chat(&ChatSummary {
+                jid: jid.into(),
+                name: name.into(),
+                is_group,
+                last_ts: ts,
+                last_preview: "halo".into(),
+                unread: if jid.starts_with('1') { 2 } else { 0 },
+                pinned: false,
+                archived: false,
+                muted: false,
+            })
+            .unwrap();
+        }
+        // Pin chat 1 -> must sort ahead of newer chat 3.
+        db.set_chat_pin("1@s.whatsapp.net", true).unwrap();
+        // Archive chat 3 -> must leave All and appear only under Archived.
+        db.set_chat_archive("3@s.whatsapp.net", true).unwrap();
+        db.set_chat_mute("2@g.us", true).unwrap();
+
+        let all = db.list_chats("", ChatFilter::All, 10).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].jid, "1@s.whatsapp.net");
+        assert!(all[0].pinned);
+        assert!(db.is_chat_muted("2@g.us"));
+
+        let unread = db.list_chats("", ChatFilter::Unread, 10).unwrap();
+        assert_eq!(unread.len(), 1);
+        let groups = db.list_chats("", ChatFilter::Groups, 10).unwrap();
+        assert_eq!(groups.len(), 1);
+        let archived = db.list_chats("", ChatFilter::Archived, 10).unwrap();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].jid, "3@s.whatsapp.net");
+
+        let cfg = AppearanceConfig {
+            theme_mode: ThemeMode::Oled,
+            accent_rgb: Some(0x2B7DE9),
+            wallpaper_kind: WallpaperKind::Pattern,
+            wallpaper_path: None,
+            wallpaper_dim: 60,
+            font_zoom: 115,
+        };
+        db.save_appearance(&cfg).unwrap();
+        assert_eq!(db.load_appearance(), cfg);
     }
 }
