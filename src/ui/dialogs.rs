@@ -1,0 +1,410 @@
+//! Native Windows dialogs, clipboard helpers, and safe attachment opening.
+
+use std::path::{Path, PathBuf};
+
+use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    GetDIBits, GetObjectW, HBITMAP,
+};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows_sys::Win32::UI::Shell::{
+    DragFinish, DragQueryFileW, DragQueryPoint, HDROP, ShellExecuteW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW, SW_SHOWNORMAL,
+};
+
+use crate::model::{PendingFile, format_bytes, now_unix};
+use crate::safety;
+use crate::ui::theme::to_wide;
+use crate::ui::wic;
+
+/// Maximum files accepted in a single drag-and-drop / paste / picker batch.
+pub const MAX_DROP_FILES: usize = 10;
+
+const CF_BITMAP: u32 = 2;
+const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
+const CF_DIBV5: u32 = 17;
+
+/// Result of inspecting the Windows clipboard on `Ctrl+V`.
+pub enum ClipboardPaste {
+    /// Files copied from Explorer (`CF_HDROP`).
+    Files(Vec<PathBuf>),
+    /// Bitmap/screenshot saved to a PNG file via Windows WIC.
+    ImageFile(PathBuf),
+    /// Clipboard contains plain text (or nothing attachable) — let standard EDIT paste handle it.
+    PlainText,
+}
+
+/// Opens the native Windows file picker supporting multi-selection of images or documents.
+pub fn pick_files_to_send(hwnd: HWND) -> Vec<PathBuf> {
+    let mut file_buf = vec![0u16; 32_768];
+    let filter: Vec<u16> =
+        "Semua File (*.*)\0*.*\0Gambar (*.jpg;*.png;*.webp)\0*.jpg;*.jpeg;*.png;*.webp\0Dokumen (*.pdf;*.docx;*.xlsx;*.txt)\0*.pdf;*.docx;*.xlsx;*.txt\0\0"
+            .encode_utf16()
+            .collect();
+    let title = to_wide("Pilih Foto atau Dokumen untuk Dikirim");
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST
+        | OFN_PATHMUSTEXIST
+        | OFN_NOCHANGEDIR
+        | OFN_ALLOWMULTISELECT
+        | OFN_EXPLORER;
+
+    // SAFETY: `ofn` and all pointed buffers remain valid for the duration of the modal dialog.
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return Vec::new();
+    }
+    parse_multi_open_buffer(&file_buf)
+}
+
+fn parse_multi_open_buffer(buf: &[u16]) -> Vec<PathBuf> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() {
+        let Some(rel_end) = buf[start..].iter().position(|&c| c == 0) else {
+            break;
+        };
+        if rel_end == 0 {
+            break;
+        }
+        parts.push(String::from_utf16_lossy(&buf[start..start + rel_end]));
+        start += rel_end + 1;
+    }
+    match parts.len() {
+        0 => Vec::new(),
+        1 => vec![PathBuf::from(&parts[0])],
+        _ => {
+            let dir = Path::new(&parts[0]);
+            parts[1..]
+                .iter()
+                .take(MAX_DROP_FILES)
+                .map(|name| dir.join(name))
+                .collect()
+        }
+    }
+}
+
+/// Checks if the Windows clipboard holds copied files (`CF_HDROP`) or an image/screenshot
+/// (`CF_BITMAP` / `CF_DIB` / `CF_DIBV5`). If an image is present, encodes it to a PNG inside `paste_dir`.
+pub fn read_clipboard_attachment(hwnd: HWND, paste_dir: &Path) -> Result<ClipboardPaste, String> {
+    unsafe {
+        let has_files = IsClipboardFormatAvailable(CF_HDROP) != 0;
+        let has_img = IsClipboardFormatAvailable(CF_BITMAP) != 0
+            || IsClipboardFormatAvailable(CF_DIB) != 0
+            || IsClipboardFormatAvailable(CF_DIBV5) != 0;
+        if !has_files && !has_img {
+            return Ok(ClipboardPaste::PlainText);
+        }
+        if OpenClipboard(hwnd) == 0 {
+            return Ok(ClipboardPaste::PlainText);
+        }
+
+        // 1. Prefer CF_HDROP (copied files from Windows Explorer)
+        if has_files {
+            let h = GetClipboardData(CF_HDROP) as HDROP;
+            if !h.is_null() {
+                let mut paths = Vec::new();
+                let count = DragQueryFileW(h, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+                let limit = (count as usize).min(MAX_DROP_FILES);
+                for idx in 0..limit {
+                    let len = DragQueryFileW(h, idx as u32, std::ptr::null_mut(), 0);
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let written =
+                        DragQueryFileW(h, idx as u32, buf.as_mut_ptr(), buf.len() as u32);
+                    if written > 0 {
+                        paths.push(PathBuf::from(String::from_utf16_lossy(
+                            &buf[..written as usize],
+                        )));
+                    }
+                }
+                CloseClipboard();
+                if !paths.is_empty() {
+                    return Ok(ClipboardPaste::Files(paths));
+                }
+                return Ok(ClipboardPaste::PlainText);
+            }
+        }
+
+        // 2. Screenshot / copied image via Windows auto-synthesized CF_BITMAP -> GetDIBits -> WIC PNG
+        if has_img {
+            let hbmp = GetClipboardData(CF_BITMAP) as HBITMAP;
+            if !hbmp.is_null() {
+                let mut bm: BITMAP = std::mem::zeroed();
+                let got = GetObjectW(
+                    hbmp,
+                    size_of::<BITMAP>() as i32,
+                    (&mut bm as *mut BITMAP).cast(),
+                );
+                if got > 0 && bm.bmWidth > 0 && bm.bmHeight > 0 {
+                    let w = bm.bmWidth as u32;
+                    let h = bm.bmHeight as u32;
+                    let mut bmi: BITMAPINFO = std::mem::zeroed();
+                    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+                    bmi.bmiHeader.biWidth = bm.bmWidth;
+                    bmi.bmiHeader.biHeight = -bm.bmHeight; // top-down
+                    bmi.bmiHeader.biPlanes = 1;
+                    bmi.bmiHeader.biBitCount = 32;
+                    bmi.bmiHeader.biCompression = BI_RGB;
+
+                    let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+                    let hdc = CreateCompatibleDC(std::ptr::null_mut());
+                    let lines = if !hdc.is_null() {
+                        let r = GetDIBits(
+                            hdc,
+                            hbmp,
+                            0,
+                            h,
+                            pixels.as_mut_ptr().cast(),
+                            &mut bmi,
+                            DIB_RGB_COLORS,
+                        );
+                        DeleteDC(hdc);
+                        r
+                    } else {
+                        0
+                    };
+                    CloseClipboard();
+
+                    if lines > 0 {
+                        let ts = now_unix();
+                        let nanos = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.subsec_millis())
+                            .unwrap_or(0);
+                        let out = paste_dir.join(format!("screenshot-{ts}-{nanos:03}.png"));
+                        wic::encode_bgra_to_png(w, h, &pixels, &out)?;
+                        return Ok(ClipboardPaste::ImageFile(out));
+                    }
+                    return Err("Gagal membaca piksel gambar dari clipboard.".into());
+                }
+            }
+        }
+
+        CloseClipboard();
+        Ok(ClipboardPaste::PlainText)
+    }
+}
+
+/// Converts validated local paths into `PendingFile` items for the staging preview bar.
+pub fn build_pending_files(paths: Vec<PathBuf>, cleanup_on_cancel: bool) -> Vec<PendingFile> {
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let meta = std::fs::metadata(&path).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+                .to_owned();
+            let (_, is_image) = safety::classify_upload_file(&path);
+            Some(PendingFile {
+                path,
+                name,
+                size: meta.len(),
+                is_image,
+                cleanup_on_cancel,
+            })
+        })
+        .collect()
+}
+
+/// Opens an external HTTP/HTTPS URL in the user's default browser only after strict validation.
+pub fn open_url_safely(hwnd: HWND, raw_url: &str) -> bool {
+    let Some(valid) = safety::validate_external_url(raw_url) else {
+        return false;
+    };
+    let verb = to_wide("open");
+    let target = to_wide(valid);
+    // SAFETY: validated HTTP(S) URL with NUL-terminated UTF-16 buffers.
+    unsafe {
+        ShellExecuteW(
+            hwnd,
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        ) as isize
+            > 32
+    }
+}
+
+/// Copies UTF-8 text to the Windows clipboard cleanly without external crates.
+pub fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
+    let wide = to_wide(text);
+    let byte_len = wide.len() * size_of::<u16>();
+    // SAFETY: standard Win32 clipboard ownership transfer protocol.
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(hmem).cast::<u16>();
+        if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                CloseClipboard();
+                return false;
+            }
+        }
+        CloseClipboard();
+        true
+    }
+}
+
+/// Opens a downloaded attachment only if its extension is in `safety::can_open_attachment`;
+/// otherwise safely reveals it in Windows Explorer without executing it.
+pub fn open_attachment_safely(hwnd: HWND, path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    if safety::can_open_attachment(path) {
+        let verb = to_wide("open");
+        let target = to_wide(&path.to_string_lossy());
+        // SAFETY: both strings are NUL-terminated and live through the call.
+        unsafe {
+            ShellExecuteW(
+                hwnd,
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    } else {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg("/select,")
+            .arg(path)
+            .spawn();
+    }
+}
+
+/// Shows a native Windows Yes/No confirmation dialog.
+pub fn confirm_yes_no(hwnd: HWND, title: &str, message: &str) -> bool {
+    let t = to_wide(title);
+    let m = to_wide(message);
+    // SAFETY: NUL-terminated UTF-16 strings.
+    unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES }
+}
+
+/// Extracts all dropped file paths and drop client coordinates from a Win32 `WM_DROPFILES` handle,
+/// always releasing `hdrop` via `DragFinish`.
+pub fn extract_dropped_files(hdrop: HDROP) -> (POINT, Vec<PathBuf>) {
+    let mut pt = POINT { x: 0, y: 0 };
+    let mut paths = Vec::new();
+    // SAFETY: `hdrop` is a valid HDROP supplied by WM_DROPFILES and finished unconditionally below.
+    unsafe {
+        DragQueryPoint(hdrop, &mut pt);
+        let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+        let limit = (count as usize).min(MAX_DROP_FILES);
+        for idx in 0..limit {
+            let len = DragQueryFileW(hdrop, idx as u32, std::ptr::null_mut(), 0);
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let written = DragQueryFileW(hdrop, idx as u32, buf.as_mut_ptr(), buf.len() as u32);
+            if written > 0 {
+                paths.push(PathBuf::from(String::from_utf16_lossy(
+                    &buf[..written as usize],
+                )));
+            }
+        }
+        DragFinish(hdrop);
+    }
+    (pt, paths)
+}
+
+/// Filters dropped paths to regular files (skipping directories) up to `MAX_DROP_FILES`,
+/// returning `(valid_files, skipped_dirs)`.
+pub fn filter_dropped_files(paths: Vec<PathBuf>) -> (Vec<PathBuf>, usize) {
+    let mut valid = Vec::new();
+    let mut skipped_dirs = 0usize;
+    for path in paths {
+        if valid.len() >= MAX_DROP_FILES {
+            break;
+        }
+        if path.is_file() {
+            valid.push(path);
+        } else if path.is_dir() {
+            skipped_dirs += 1;
+        }
+    }
+    (valid, skipped_dirs)
+}
+
+/// Builds a concise confirmation prompt showing target chat and filenames/sizes before sending.
+pub fn format_drop_confirm(chat_name: &str, files: &[PathBuf]) -> String {
+    let mut out = if files.len() == 1 {
+        format!("Kirim file ini ke \"{chat_name}\"?\n\n")
+    } else {
+        format!("Kirim {} file ini ke \"{chat_name}\"?\n\n", files.len())
+    };
+    for path in files {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file");
+        let size = std::fs::metadata(path)
+            .map(|m| format!(" ({})", format_bytes(m.len())))
+            .unwrap_or_default();
+        out.push_str(&format!("• {name}{size}\n"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_dropped_files_keeps_files_and_skips_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("folder");
+        std::fs::create_dir(&sub).unwrap();
+        let f1 = dir.path().join("foto.png");
+        let f2 = dir.path().join("laporan.pdf");
+        std::fs::write(&f1, b"png").unwrap();
+        std::fs::write(&f2, b"pdf-content").unwrap();
+
+        let (valid, skipped) = filter_dropped_files(vec![sub, f1.clone(), f2.clone()]);
+        assert_eq!(valid, vec![f1.clone(), f2]);
+        assert_eq!(skipped, 1);
+
+        let prompt = format_drop_confirm("Budi", &[f1]);
+        assert!(prompt.contains("Budi"));
+        assert!(prompt.contains("foto.png"));
+    }
+}

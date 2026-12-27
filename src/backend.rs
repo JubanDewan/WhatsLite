@@ -1,0 +1,2372 @@
+//! Single-threaded Tokio backend managing WhatsApp protocol (`whatsapp-rust`) and local SQLite archive.
+//!
+//! Architecture:
+//! - Runs on ONE OS thread (`tokio::runtime::Builder::new_current_thread()`), avoiding thread-pool RAM overhead.
+//! - Communicates with the Win32 UI strictly via `BackendCmd` / `UiEvent` channels and a `Waker` callback.
+//! - Never logs message bodies, phone numbers, keys, or QR payloads.
+
+use std::collections::HashSet;
+use std::io::{self, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc as std_mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use tokio::sync::mpsc as tokio_mpsc;
+use whatsapp_rust::download::MediaType;
+use whatsapp_rust::media::{DocumentOptions, ImageOptions, document_message, image_message};
+use whatsapp_rust::pair::NATIVE_CAMERA_DEEP_LINK_PREFIX;
+use whatsapp_rust::pair_code::PairCodeOptions;
+use whatsapp_rust::prelude::{
+    Bot, BotHandle, Client, EditOptions, Jid, MessageBuilderExt, MessageExt, MessageField,
+    MessageId, MessageRef, SendOptions, wa,
+};
+use whatsapp_rust::store::SqliteStore;
+use whatsapp_rust::types::events as wa_events;
+use whatsapp_rust::types::message::MessageInfo;
+use whatsapp_rust::upload::UploadOptions;
+use whatsapp_rust::wacore::download::{DownloadWriter, Downloadable};
+use whatsapp_rust::wacore::history_sync::{HistorySyncStream, MAX_DECOMPRESSED};
+use whatsapp_rust::wacore::store::DevicePropsOverride;
+use whatsapp_rust::wacore::types::presence::{ChatActivity, ReceiptType};
+use whatsapp_rust::wacore_binary::jid::JidExt;
+use whatsapp_rust::waproto::protobuf::Message as _;
+use whatsapp_rust::RevokeType;
+
+use crate::model::{
+    BackendCmd, ChatMessage, ChatSummary, LinkState, MAX_DOWNLOAD_BYTES, MediaMeta, MessageKind,
+    MessageStatus, PAGE_SIZE, Quote, TypingActivity, UiEvent, now_unix, short_jid,
+};
+use crate::safety;
+use crate::storage::Archive;
+
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+pub struct BackendHandle {
+    cmd_tx: tokio_mpsc::UnboundedSender<BackendCmd>,
+    event_rx: std_mpsc::Receiver<UiEvent>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl BackendHandle {
+    pub fn spawn(data_dir: PathBuf, demo: bool, waker: Waker) -> Self {
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (event_tx, event_rx) = std_mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("whatslite-worker".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = event_tx.send(UiEvent::Error(format!(
+                            "Gagal memulai runtime backend: {err}"
+                        )));
+                        waker();
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let mut worker = Worker::new(data_dir, demo, cmd_rx, event_tx, waker);
+                    worker.run().await;
+                });
+            })
+            .expect("gagal membuat thread backend");
+
+        Self {
+            cmd_tx,
+            event_rx,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn send(&self, cmd: BackendCmd) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn drain_events(&self) -> Vec<UiEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.event_rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.cmd_tx.send(BackendCmd::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for BackendHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct WaEventBridge {
+    gen_id: u64,
+    tx: tokio_mpsc::UnboundedSender<(u64, Arc<wa_events::Event>)>,
+}
+
+impl wa_events::EventHandler for WaEventBridge {
+    fn handle_event(&self, event: Arc<wa_events::Event>) {
+        let _ = self.tx.send((self.gen_id, event));
+    }
+}
+
+struct Worker {
+    data_dir: PathBuf,
+    demo: bool,
+    archive: Option<Archive>,
+    cmd_rx: tokio_mpsc::UnboundedReceiver<BackendCmd>,
+    wa_tx: tokio_mpsc::UnboundedSender<(u64, Arc<wa_events::Event>)>,
+    wa_rx: tokio_mpsc::UnboundedReceiver<(u64, Arc<wa_events::Event>)>,
+    internal_tx: tokio_mpsc::UnboundedSender<InternalMsg>,
+    internal_rx: tokio_mpsc::UnboundedReceiver<InternalMsg>,
+    event_tx: std_mpsc::Sender<UiEvent>,
+    waker: Waker,
+    client: Option<Arc<Client>>,
+    bot_handle: Option<BotHandle>,
+    bot_gen: u64,
+    me_jid: String,
+    me_name: String,
+    active_downloads: HashSet<(String, String)>,
+    connected: bool,
+    logged_out: bool,
+    contacts_syncing: bool,
+}
+
+enum InternalMsg {
+    Downloaded {
+        chat_jid: String,
+        msg_id: String,
+        open_after: bool,
+        result: Result<PathBuf, String>,
+    },
+    SentFile {
+        chat_jid: String,
+        result: Result<ChatMessage, String>,
+    },
+    Edited {
+        chat_jid: String,
+        msg_id: String,
+        new_text: String,
+        result: Result<(), String>,
+    },
+    Revoked {
+        chat_jid: String,
+        msg_id: String,
+        result: Result<(), String>,
+    },
+    DeletedForMe {
+        chat_jid: String,
+        msg_id: String,
+        result: Result<(), String>,
+    },
+    PairCode(Result<String, String>),
+    HistoryParsed(Result<ParsedHistory, String>),
+    GroupNameResolved {
+        chat_jid: String,
+        subject: String,
+    },
+    ContactsSynced(bool),
+    NeedRelink {
+        gen_id: u64,
+        reset_session: bool,
+    },
+}
+
+struct ParsedHistory {
+    chats: Vec<ParsedHistoryChat>,
+    push_names: Vec<(String, String)>,
+    lids: Vec<(String, String)>,
+}
+
+struct ParsedHistoryChat {
+    jid: String,
+    lid_jid: Option<String>,
+    pn_jid: Option<String>,
+    name: Option<String>,
+    unread: u32,
+    messages: Vec<(ChatMessage, Option<Vec<u8>>)>,
+}
+
+impl Worker {
+    fn new(
+        data_dir: PathBuf,
+        demo: bool,
+        cmd_rx: tokio_mpsc::UnboundedReceiver<BackendCmd>,
+        event_tx: std_mpsc::Sender<UiEvent>,
+        waker: Waker,
+    ) -> Self {
+        let (wa_tx, wa_rx) = tokio_mpsc::unbounded_channel();
+        let (internal_tx, internal_rx) = tokio_mpsc::unbounded_channel();
+        Self {
+            data_dir,
+            demo,
+            archive: None,
+            cmd_rx,
+            wa_tx,
+            wa_rx,
+            internal_tx,
+            internal_rx,
+            event_tx,
+            waker,
+            client: None,
+            bot_handle: None,
+            bot_gen: 0,
+            me_jid: String::new(),
+            me_name: String::new(),
+            active_downloads: HashSet::new(),
+            connected: false,
+            logged_out: false,
+            contacts_syncing: false,
+        }
+    }
+
+    fn emit(&self, event: UiEvent) {
+        let _ = self.event_tx.send(event);
+        (self.waker)();
+    }
+
+    async fn run(&mut self) {
+        let archive_path = self.data_dir.join(if self.demo {
+            "demo_archive.db"
+        } else {
+            "archive.db"
+        });
+        match Archive::open(&archive_path) {
+            Ok(mut db) => {
+                if self.demo {
+                    let _ = db.seed_demo_data();
+                    if let Some(demo_img) = ensure_demo_sample_image(&self.data_dir) {
+                        let _ = db.set_media_path("62811100002@s.whatsapp.net", "demo-5", &demo_img);
+                    }
+                }
+                self.me_jid = db.get_meta("me_jid").ok().flatten().unwrap_or_default();
+                self.me_name = db.get_meta("me_name").ok().flatten().unwrap_or_default();
+                self.archive = Some(db);
+            }
+            Err(err) => {
+                self.emit(UiEvent::Error(format!("Gagal membuka arsip lokal: {err}")));
+                return;
+            }
+        }
+
+        // Offline-first: immediately load local chats before network connects.
+        self.emit_chats("");
+
+        if self.demo {
+            self.connected = true;
+            self.me_jid = "me@s.whatsapp.net".into();
+            self.me_name = "Mode Demo Offline".into();
+            self.emit(UiEvent::LinkChanged(LinkState::Connected {
+                me_jid: self.me_jid.clone(),
+                me_name: self.me_name.clone(),
+            }));
+        } else {
+            self.start_whatsapp(false).await;
+        }
+
+        loop {
+            tokio::select! {
+                cmd = self.cmd_rx.recv() => {
+                    match cmd {
+                        Some(BackendCmd::Shutdown) | None => break,
+                        Some(cmd) => self.handle_cmd(cmd).await,
+                    }
+                }
+                ev = self.wa_rx.recv() => {
+                    if let Some((gen_id, ev)) = ev
+                        && gen_id == self.bot_gen
+                    {
+                        self.handle_wa_event(&ev).await;
+                    }
+                }
+                internal = self.internal_rx.recv() => {
+                    if let Some(msg) = internal {
+                        self.handle_internal(msg).await;
+                    }
+                }
+            }
+        }
+
+        self.stop_whatsapp().await;
+    }
+
+    async fn start_whatsapp(&mut self, reset_session: bool) {
+        // Always shut down the previous BotHandle cleanly BEFORE touching session.db
+        // so Windows releases SQLite file locks before any session reset.
+        self.stop_whatsapp().await;
+        self.bot_gen = self.bot_gen.wrapping_add(1);
+        let gen_id = self.bot_gen;
+        self.emit(UiEvent::LinkChanged(LinkState::Connecting));
+
+        if let Err(err) = std::fs::create_dir_all(&self.data_dir) {
+            self.emit(UiEvent::Error(format!(
+                "Gagal membuat folder data lokal: {err}"
+            )));
+            return;
+        }
+
+        if reset_session || self.logged_out {
+            if let Err(err) = self.clear_session_files().await {
+                self.emit(UiEvent::Error(format!(
+                    "Gagal mereset sesi lama sebelum membuat QR baru: {err}"
+                )));
+                return;
+            }
+            self.logged_out = false;
+        }
+
+        let session_path = self.data_dir.join("session.db");
+        let store = match SqliteStore::open(&session_path.to_string_lossy()).await {
+            Ok(store) => store,
+            Err(err) => {
+                self.emit(UiEvent::Error(format!("Gagal membuka session store: {err}")));
+                return;
+            }
+        };
+
+        let bridge = WaEventBridge {
+            gen_id,
+            tx: self.wa_tx.clone(),
+        };
+        let built = Bot::builder()
+            .with_backend(store)
+            .with_device_props(
+                DevicePropsOverride::new()
+                    .with_os("WhatsLite")
+                    .with_version(app_version())
+                    .with_platform_type(wa::device_props::PlatformType::DESKTOP),
+            )
+            .with_event_handler(bridge)
+            .build()
+            .await;
+
+        let bot = match built {
+            Ok(bot) => bot,
+            Err(err) => {
+                self.emit(UiEvent::Error(format!(
+                    "Gagal inisialisasi klien WhatsApp: {err}"
+                )));
+                return;
+            }
+        };
+
+        let handle = bot.spawn();
+        let client = handle.client();
+        self.logged_out = false;
+        self.client = Some(client);
+        self.bot_handle = Some(handle);
+    }
+
+    async fn stop_whatsapp(&mut self) {
+        self.connected = false;
+        self.client = None;
+        if let Some(handle) = self.bot_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), handle.shutdown()).await;
+        }
+    }
+
+    async fn handle_cmd(&mut self, cmd: BackendCmd) {
+        match cmd {
+            BackendCmd::LoadChats { query } => {
+                self.emit_chats(&query);
+            }
+            BackendCmd::LoadMessages {
+                chat_jid,
+                before_ts,
+                limit,
+            } => {
+                let limit = limit.clamp(10, 200);
+                if let Some(db) = &self.archive {
+                    match db.load_messages(&chat_jid, before_ts, limit) {
+                        Ok((messages, has_more)) => {
+                            self.emit(UiEvent::MessagesLoaded {
+                                chat_jid,
+                                messages,
+                                prepend: before_ts.is_some(),
+                                has_more,
+                            });
+                        }
+                        Err(err) => self.emit(UiEvent::Error(format!("Gagal memuat pesan: {err}"))),
+                    }
+                }
+            }
+            BackendCmd::SearchMessages { query } => {
+                if let Some(db) = &self.archive {
+                    match db.search_messages(&query, 50) {
+                        Ok(results) => self.emit(UiEvent::SearchResults { query, results }),
+                        Err(err) => {
+                            self.emit(UiEvent::Error(format!("Pencarian lokal gagal: {err}")))
+                        }
+                    }
+                }
+            }
+            BackendCmd::SendText {
+                chat_jid,
+                text,
+                reply_to,
+            } => {
+                let text = text.trim().to_owned();
+                if text.is_empty() {
+                    return;
+                }
+                self.send_text(chat_jid, text, reply_to).await;
+            }
+            BackendCmd::SendFile {
+                chat_jid,
+                path,
+                caption,
+            } => {
+                self.send_file(chat_jid, path, caption).await;
+            }
+            BackendCmd::SendReaction {
+                chat_jid,
+                msg_id,
+                sender_jid,
+                from_me,
+                emoji,
+            } => {
+                self.send_reaction(chat_jid, msg_id, sender_jid, from_me, emoji)
+                    .await;
+            }
+            BackendCmd::EditMessage {
+                chat_jid,
+                msg_id,
+                new_text,
+            } => {
+                let new_text = new_text.trim().to_owned();
+                if !new_text.is_empty() {
+                    self.edit_message(chat_jid, msg_id, new_text).await;
+                }
+            }
+            BackendCmd::DeleteMessageForMe {
+                chat_jid,
+                msg_id,
+                sender_jid,
+                from_me,
+                ts,
+            } => {
+                self.delete_message_for_me(chat_jid, msg_id, sender_jid, from_me, ts)
+                    .await;
+            }
+            BackendCmd::DeleteMessageForEveryone { chat_jid, msg_id } => {
+                self.delete_message_for_everyone(chat_jid, msg_id).await;
+            }
+            BackendCmd::SendChatState { chat_jid, typing } => {
+                if !self.demo
+                    && self.connected
+                    && let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>())
+                {
+                    tokio::spawn(async move {
+                        let _ = if typing {
+                            client.chatstate().send_composing(&jid).await
+                        } else {
+                            client.chatstate().send_paused(&jid).await
+                        };
+                    });
+                }
+            }
+            BackendCmd::DownloadMedia {
+                chat_jid,
+                msg_id,
+                open_after,
+            } => {
+                self.download_media(chat_jid, msg_id, open_after);
+            }
+            BackendCmd::MarkRead { chat_jid } => {
+                if let Some(db) = &self.archive {
+                    let _ = db.mark_chat_read(&chat_jid);
+                }
+                self.emit_chats("");
+                if !self.demo
+                    && self.connected
+                    && let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>())
+                {
+                    // Mark latest unread incoming message read if available.
+                    let latest_incoming = self
+                        .archive
+                        .as_ref()
+                        .and_then(|db| db.load_messages(&chat_jid, None, 10).ok())
+                        .and_then(|(msgs, _)| {
+                            msgs.into_iter().rev().find(|m| !m.from_me)
+                        });
+                    if let Some(msg) = latest_incoming {
+                        let sender = if jid.is_group() {
+                            msg.sender_jid.parse::<Jid>().ok()
+                        } else {
+                            None
+                        };
+                        let msg_id = msg.id;
+                        tokio::spawn(async move {
+                            let _ = client
+                                .mark_as_read(&jid, sender.as_ref(), &[msg_id.as_str()])
+                                .await;
+                        });
+                    }
+                }
+            }
+            BackendCmd::PairWithPhone { phone } => {
+                if self.demo {
+                    self.emit(UiEvent::StatusNotice(
+                        "Tautan nomor tidak aktif di mode demo.".into(),
+                    ));
+                    return;
+                }
+                let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+                if digits.len() < 8 {
+                    self.emit(UiEvent::Error(
+                        "Masukkan nomor telepon internasional tanpa + (contoh: 6281234567890)."
+                            .into(),
+                    ));
+                    return;
+                }
+                let Some(client) = self.client.clone() else {
+                    self.emit(UiEvent::Error("Belum terhubung ke server WhatsApp.".into()));
+                    return;
+                };
+                let tx = self.internal_tx.clone();
+                tokio::spawn(async move {
+                    let res = client
+                        .pair_with_code(PairCodeOptions {
+                            phone_number: digits,
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(InternalMsg::PairCode(res));
+                });
+            }
+            BackendCmd::Relink { reset_session } => {
+                if !self.demo {
+                    self.start_whatsapp(reset_session).await;
+                }
+            }
+            BackendCmd::Logout => {
+                if self.demo {
+                    self.emit(UiEvent::StatusNotice(
+                        "Mode demo: keluar dari jendela untuk menutup.".into(),
+                    ));
+                    return;
+                }
+                if let Some(client) = self.client.clone() {
+                    let _ = tokio::time::timeout(Duration::from_secs(10), client.logout()).await;
+                }
+                self.stop_whatsapp().await;
+                self.logged_out = true;
+                let _ = self.clear_session_files().await;
+                self.emit(UiEvent::LinkChanged(LinkState::LoggedOut));
+            }
+            BackendCmd::Shutdown => {}
+        }
+    }
+
+    async fn handle_wa_event(&mut self, event: &wa_events::Event) {
+        use wa_events::Event as E;
+        match event {
+            E::PairingQrCode(qr) => {
+                let payload = format!("{NATIVE_CAMERA_DEEP_LINK_PREFIX}{}", qr.code);
+                self.emit(UiEvent::LinkChanged(LinkState::QrCode(payload)));
+            }
+            E::PairingCode(code) => {
+                self.emit(UiEvent::LinkChanged(LinkState::PairingCode(
+                    code.code.clone(),
+                )));
+            }
+            E::PairingCodeError(err) => {
+                self.emit(UiEvent::Error(format!(
+                    "Gagal menautkan nomor telepon: {}",
+                    err.error
+                )));
+            }
+            E::PairingQrCodesExhausted(ex) => {
+                if ex.disconnected {
+                    let _ = self.internal_tx.send(InternalMsg::NeedRelink {
+                        gen_id: self.bot_gen,
+                        reset_session: false,
+                    });
+                }
+            }
+            E::PairSuccess(pair) => {
+                self.me_jid = pair.id.to_non_ad_string();
+                if let Some(db) = &self.archive {
+                    let _ = db.set_meta("me_jid", &self.me_jid);
+                }
+                self.emit(UiEvent::LinkChanged(LinkState::Connecting));
+            }
+            E::Connected(_) => {
+                self.connected = true;
+                self.logged_out = false;
+                if let Some(client) = &self.client {
+                    if let Some(pn) = client.pn() {
+                        self.me_jid = pn.to_non_ad_string();
+                    }
+                    let push = client.push_name();
+                    if !push.is_empty() {
+                        self.me_name = push;
+                    }
+                }
+                if let Some(db) = &self.archive {
+                    if !self.me_jid.is_empty() {
+                        let _ = db.set_meta("me_jid", &self.me_jid);
+                    }
+                    if !self.me_name.is_empty() {
+                        let _ = db.set_meta("me_name", &self.me_name);
+                    }
+                }
+                self.emit(UiEvent::LinkChanged(LinkState::Connected {
+                    me_jid: self.me_jid.clone(),
+                    me_name: if self.me_name.is_empty() {
+                        short_jid(&self.me_jid)
+                    } else {
+                        self.me_name.clone()
+                    },
+                }));
+                self.emit_chats("");
+                self.sync_phone_contacts();
+                self.resolve_unnamed_groups();
+            }
+            E::Disconnected(disc) => {
+                self.connected = false;
+                self.emit(UiEvent::LinkChanged(LinkState::Disconnected(
+                    disc.reason.to_string(),
+                )));
+            }
+            E::ConnectFailure(failure) => {
+                self.connected = false;
+                if failure.reason.is_logged_out() {
+                    self.logged_out = true;
+                    self.stop_whatsapp().await;
+                    let _ = self.clear_session_files().await;
+                    self.emit(UiEvent::LinkChanged(LinkState::LoggedOut));
+                    self.emit(UiEvent::Error(
+                        "Sesi WhatsApp telah dicabut dari HP. Klik 'Tautkan QR' untuk menautkan ulang."
+                            .into(),
+                    ));
+                } else {
+                    let detail = failure
+                        .message
+                        .as_deref()
+                        .map(|m| format!(": {m}"))
+                        .unwrap_or_default();
+                    let msg = format!("Koneksi WhatsApp gagal ({:?}){detail}", failure.reason);
+                    self.emit(UiEvent::LinkChanged(LinkState::Disconnected(msg.clone())));
+                    self.emit(UiEvent::Error(msg));
+                }
+            }
+            E::StreamReplaced(_) => {
+                self.connected = false;
+                let msg = "Sesi WhatsApp digantikan oleh koneksi lain.".to_owned();
+                self.emit(UiEvent::LinkChanged(LinkState::Disconnected(msg.clone())));
+                self.emit(UiEvent::Error(msg));
+            }
+            E::LoggedOut(_) => {
+                self.connected = false;
+                self.logged_out = true;
+                self.stop_whatsapp().await;
+                let _ = self.clear_session_files().await;
+                self.emit(UiEvent::LinkChanged(LinkState::LoggedOut));
+                self.emit(UiEvent::Error(
+                    "Perangkat terputus (Logged Out). Klik 'Tautkan QR' untuk menautkan ulang."
+                        .into(),
+                ));
+            }
+            E::TemporaryBan(ban) => {
+                self.connected = false;
+                self.emit(UiEvent::Error(format!(
+                    "Akun diblokir sementara oleh WhatsApp ({:?}).",
+                    ban.code
+                )));
+            }
+            E::ClientOutdated(_) => {
+                self.emit(UiEvent::Error(
+                    "Versi protokol WhatsApp ditolak server. Perbarui dependensi whatsapp-rust."
+                        .into(),
+                ));
+            }
+            E::Messages(batch) => {
+                for inbound in batch.messages.iter() {
+                    self.ingest_live(&inbound.message, &inbound.info);
+                }
+                self.emit_chats("");
+            }
+            E::ServerAck(ack) => {
+                if ack.class.as_deref() == Some("message")
+                    && ack.error.is_none()
+                    && !ack.id.is_empty()
+                    && let Some(db) = &self.archive
+                    && let Ok(Some(chat_jid)) =
+                        db.update_message_status_by_id(&ack.id, MessageStatus::Sent)
+                {
+                    self.emit(UiEvent::MessageStatusUpdated {
+                        chat_jid,
+                        msg_ids: vec![ack.id.clone()],
+                        status: MessageStatus::Sent,
+                    });
+                }
+            }
+            E::Receipt(receipt) => {
+                let chat_jid = self.canonical_jid(&receipt.source.chat.to_non_ad_string());
+                match receipt.r#type {
+                    ReceiptType::ReadSelf => {
+                        if let Some(db) = &self.archive {
+                            let _ = db.mark_chat_read(&chat_jid);
+                        }
+                        self.emit_chats("");
+                    }
+                    ReceiptType::Delivered | ReceiptType::Read | ReceiptType::Played => {
+                        let status = match receipt.r#type {
+                            ReceiptType::Delivered => MessageStatus::Delivered,
+                            ReceiptType::Read | ReceiptType::Played => MessageStatus::Read,
+                            _ => MessageStatus::Sent,
+                        };
+                        let ids: Vec<String> = receipt
+                            .message_ids
+                            .iter()
+                            .map(|id| id.as_str().to_owned())
+                            .collect();
+                        if !ids.is_empty()
+                            && let Some(db) = &self.archive
+                            && let Ok(changed) = db.update_message_status(&chat_jid, &ids, status)
+                            && !changed.is_empty()
+                        {
+                            self.emit(UiEvent::MessageStatusUpdated {
+                                chat_jid,
+                                msg_ids: changed,
+                                status,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            E::ChatPresence(cp) => {
+                if cp.source.is_from_me {
+                    return;
+                }
+                let chat_jid = self.canonical_jid(&cp.source.chat.to_non_ad_string());
+                if chat_jid == "status@broadcast" || chat_jid.ends_with("@newsletter") {
+                    return;
+                }
+                let activity = match cp.state {
+                    ChatActivity::Typing => TypingActivity::Typing,
+                    ChatActivity::RecordingAudio => TypingActivity::Recording,
+                    _ => TypingActivity::Idle,
+                };
+                let actor = if chat_jid.ends_with("@g.us") {
+                    let sender_jid = self.canonical_jid(&cp.source.sender.to_non_ad_string());
+                    let name = self
+                        .archive
+                        .as_ref()
+                        .and_then(|db| db.contact_name(&sender_jid))
+                        .unwrap_or_else(|| short_jid(&sender_jid));
+                    Some(name)
+                } else {
+                    None
+                };
+                self.emit(UiEvent::ChatTyping {
+                    chat_jid,
+                    actor,
+                    activity,
+                });
+            }
+            E::DeleteMessageForMeUpdate(upd) => {
+                let chat_jid = self.canonical_jid(&upd.chat_jid.to_non_ad_string());
+                if let Some(db) = &self.archive
+                    && db
+                        .delete_message_local(&chat_jid, &upd.message_id)
+                        .unwrap_or(false)
+                {
+                    self.emit(UiEvent::MessageDeletedLocal {
+                        chat_jid,
+                        msg_id: upd.message_id.clone(),
+                    });
+                    self.emit_chats("");
+                }
+            }
+            E::HistorySync(lazy) => {
+                let compressed = lazy.compressed_bytes().clone();
+                let thumbs_dir = self.data_dir.join("thumbs");
+                let tx = self.internal_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let res = parse_history_chunk(&compressed, &thumbs_dir);
+                    let _ = tx.send(InternalMsg::HistoryParsed(res));
+                });
+            }
+            E::ContactUpdate(update) => {
+                if let Some(db) = &self.archive {
+                    if let (Some(lid), Some(pn)) = (&update.action.lid_jid, &update.action.pn_jid) {
+                        let _ = db.upsert_lid_pair(
+                            &strip_device_suffix(lid),
+                            &strip_device_suffix(pn),
+                        );
+                    }
+                    let raw_jid = strip_device_suffix(&update.jid.to_non_ad_string());
+                    if raw_jid.ends_with("@lid")
+                        && let Some(pn) = &update.action.pn_jid
+                    {
+                        let _ = db.upsert_lid_pair(&raw_jid, &strip_device_suffix(pn));
+                    } else if raw_jid.ends_with("@s.whatsapp.net")
+                        && let Some(lid) = &update.action.lid_jid
+                    {
+                        let _ = db.upsert_lid_pair(&strip_device_suffix(lid), &raw_jid);
+                    }
+                    let jid = self.canonical_jid(&raw_jid);
+                    let name = update
+                        .action
+                        .full_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            update
+                                .action
+                                .first_name
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .unwrap_or("");
+                    let _ = db.upsert_saved_contact(&jid, name);
+                }
+                self.emit_chats("");
+                self.emit(UiEvent::ContactsUpdated);
+            }
+            E::ContactRemoved(removed) => {
+                let jid = self.canonical_jid(&removed.jid.to_non_ad_string());
+                if let Some(db) = &self.archive {
+                    let _ = db.clear_saved_contact(&jid);
+                }
+                self.emit_chats("");
+                self.emit(UiEvent::ContactsUpdated);
+            }
+            E::OfflineSyncCompleted(_) => {
+                self.emit_chats("");
+            }
+            _ => {}
+        }
+    }
+
+    async fn handle_internal(&mut self, msg: InternalMsg) {
+        match msg {
+            InternalMsg::Downloaded {
+                chat_jid,
+                msg_id,
+                open_after,
+                result,
+            } => {
+                self.active_downloads
+                    .remove(&(chat_jid.clone(), msg_id.clone()));
+                match result {
+                    Ok(path) => {
+                        if let Some(db) = &self.archive {
+                            let _ = db.set_media_path(&chat_jid, &msg_id, &path);
+                        }
+                        self.emit(UiEvent::MediaReady {
+                            chat_jid,
+                            msg_id,
+                            path,
+                            open_after,
+                        });
+                    }
+                    Err(err) => self.emit(UiEvent::Error(format!("Gagal mengunduh lampiran: {err}"))),
+                }
+            }
+            InternalMsg::Edited {
+                chat_jid,
+                msg_id,
+                new_text,
+                result,
+            } => match result {
+                Ok(()) => {
+                    if let Some(db) = &self.archive {
+                        let _ = db.edit_message(&chat_jid, &msg_id, &new_text);
+                    }
+                    self.emit(UiEvent::MessageEdited {
+                        chat_jid,
+                        msg_id,
+                        new_body: new_text,
+                    });
+                    self.emit_chats("");
+                }
+                Err(err) => self.emit(UiEvent::Error(format!("Gagal mengedit pesan: {err}"))),
+            },
+            InternalMsg::Revoked {
+                chat_jid,
+                msg_id,
+                result,
+            } => match result {
+                Ok(()) => {
+                    if let Some(db) = &self.archive {
+                        let _ = db.revoke_message(&chat_jid, &msg_id);
+                    }
+                    self.emit(UiEvent::MessageRevoked { chat_jid, msg_id });
+                    self.emit_chats("");
+                }
+                Err(err) => self.emit(UiEvent::Error(format!(
+                    "Gagal menghapus pesan untuk semua: {err}"
+                ))),
+            },
+            InternalMsg::DeletedForMe {
+                chat_jid,
+                msg_id,
+                result,
+            } => match result {
+                Ok(()) => {
+                    if let Some(db) = &self.archive {
+                        let _ = db.delete_message_local(&chat_jid, &msg_id);
+                    }
+                    self.emit(UiEvent::MessageDeletedLocal { chat_jid, msg_id });
+                    self.emit_chats("");
+                }
+                Err(err) => self.emit(UiEvent::Error(format!(
+                    "Gagal menghapus pesan untuk saya: {err}"
+                ))),
+            },
+            InternalMsg::SentFile { chat_jid, result } => match result {
+                Ok(message) => {
+                    if let Some(db) = &self.archive {
+                        let _ = db.upsert_message(&message, None, false);
+                    }
+                    let chat_name = self
+                        .archive
+                        .as_ref()
+                        .map(|db| db.chat_name(&chat_jid))
+                        .unwrap_or_else(|| short_jid(&chat_jid));
+                    self.emit(UiEvent::MessageIncoming {
+                        chat_jid,
+                        chat_name,
+                        message,
+                        notify: false,
+                    });
+                    self.emit_chats("");
+                }
+                Err(err) => self.emit(UiEvent::Error(format!("Gagal mengirim file: {err}"))),
+            },
+            InternalMsg::PairCode(res) => match res {
+                Ok(code) => self.emit(UiEvent::LinkChanged(LinkState::PairingCode(code))),
+                Err(err) => self.emit(UiEvent::Error(format!(
+                    "Gagal meminta kode tautan: {err}"
+                ))),
+            },
+            InternalMsg::HistoryParsed(Ok(parsed)) => {
+                if let Some(db) = &mut self.archive {
+                    let _ = db.in_transaction(|tx| {
+                        for (lid, pn) in &parsed.lids {
+                            let _ = tx.upsert_lid_pair(lid, pn);
+                        }
+                        for chat in &parsed.chats {
+                            if let (Some(lid), Some(pn)) = (&chat.lid_jid, &chat.pn_jid) {
+                                let _ = tx.upsert_lid_pair(lid, pn);
+                            } else if chat.jid.ends_with("@lid")
+                                && let Some(pn) = &chat.pn_jid
+                            {
+                                let _ = tx.upsert_lid_pair(&chat.jid, pn);
+                            } else if chat.jid.ends_with("@s.whatsapp.net")
+                                && let Some(lid) = &chat.lid_jid
+                            {
+                                let _ = tx.upsert_lid_pair(lid, &chat.jid);
+                            }
+                        }
+                        for (jid, name) in &parsed.push_names {
+                            let canonical = tx.resolve_lid(jid).unwrap_or_else(|| jid.clone());
+                            let _ = tx.upsert_push_name(&canonical, name);
+                        }
+                        for chat in &parsed.chats {
+                            let chat_jid = tx
+                                .resolve_lid(&chat.jid)
+                                .unwrap_or_else(|| chat.jid.clone());
+                            let is_group = chat_jid.ends_with("@g.us");
+                            if let Some(name) = &chat.name {
+                                if !is_group && !is_number_only(name) {
+                                    let _ = tx.upsert_saved_contact(&chat_jid, name);
+                                }
+                                let _ = tx.upsert_chat(&ChatSummary {
+                                    jid: chat_jid.clone(),
+                                    name: name.clone(),
+                                    is_group,
+                                    last_ts: 0,
+                                    last_preview: String::new(),
+                                    unread: chat.unread,
+                                });
+                            }
+                            for (msg, raw) in &chat.messages {
+                                let mut m = msg.clone();
+                                m.chat_jid = chat_jid.clone();
+                                if let Some(resolved_sender) = tx.resolve_lid(&m.sender_jid) {
+                                    m.sender_jid = strip_device_suffix(&resolved_sender);
+                                }
+                                if !m.from_me {
+                                    if let Some(contact) = tx.contact_name(&m.sender_jid) {
+                                        m.sender_name = contact;
+                                    } else if is_group && m.sender_jid == m.chat_jid {
+                                        m.sender_name = "Anggota".into();
+                                    } else if m.sender_name.is_empty() {
+                                        m.sender_name = short_jid(&m.sender_jid);
+                                    }
+                                }
+                                let _ = tx.upsert_message(&m, raw.as_deref(), false);
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+                self.emit_chats("");
+                self.emit(UiEvent::ContactsUpdated);
+                self.resolve_unnamed_groups();
+            }
+            InternalMsg::HistoryParsed(Err(err)) => {
+                log::warn!("history chunk gagal diparsing: {err}");
+            }
+            InternalMsg::GroupNameResolved { chat_jid, subject } => {
+                if let Some(db) = &self.archive {
+                    let _ = db.set_chat_name(&chat_jid, &subject);
+                }
+                self.emit_chats("");
+            }
+            InternalMsg::ContactsSynced(complete) => {
+                self.contacts_syncing = false;
+                if complete
+                    && let Some(db) = &self.archive
+                {
+                    let _ = db.set_meta("contacts_synced_v1", "complete");
+                }
+                self.emit_chats("");
+                self.emit(UiEvent::ContactsUpdated);
+            }
+            InternalMsg::NeedRelink {
+                gen_id,
+                reset_session,
+            } => {
+                if gen_id == self.bot_gen {
+                    self.start_whatsapp(reset_session).await;
+                }
+            }
+        }
+    }
+
+    /// Replays WhatsApp's `CriticalUnblockLow` App State snapshot once per archive
+    /// so every saved phone contact name (`ContactUpdate`) arrives and matches WhatsApp.
+    fn sync_phone_contacts(&mut self) {
+        if self.demo || !self.connected || self.contacts_syncing {
+            return;
+        }
+        let already_synced = self
+            .archive
+            .as_ref()
+            .and_then(|db| db.get_meta("contacts_synced_v1").ok().flatten())
+            .is_some_and(|v| v == "complete");
+        if already_synced {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.contacts_syncing = true;
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            use whatsapp_rust::{AppStateResyncMode, WAPatchName};
+            let complete = match client
+                .resync_app_state(
+                    [WAPatchName::CriticalUnblockLow],
+                    AppStateResyncMode::Snapshot,
+                )
+                .await
+            {
+                Ok(report) => report.synced.contains(&WAPatchName::CriticalUnblockLow),
+                Err(err) => {
+                    log::warn!("sinkronisasi nama kontak WhatsApp tertunda: {err}");
+                    false
+                }
+            };
+            let _ = tx.send(InternalMsg::ContactsSynced(complete));
+        });
+    }
+
+    /// Removes `session.db` (plus WAL/SHM sidecars) with a short retry loop in case Windows
+    /// finishes releasing SQLite handles asynchronously. Never touches `archive.db`.
+    async fn clear_session_files(&self) -> Result<(), String> {
+        let files = [
+            self.data_dir.join("session.db"),
+            self.data_dir.join("session.db-wal"),
+            self.data_dir.join("session.db-shm"),
+        ];
+        for attempt in 0..5 {
+            let mut last_err = None;
+            for path in &files {
+                if path.exists()
+                    && let Err(err) = std::fs::remove_file(path)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    last_err = Some(err.to_string());
+                }
+            }
+            if last_err.is_none() {
+                return Ok(());
+            }
+            if attempt == 4 {
+                return Err(last_err.unwrap_or_default());
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        Ok(())
+    }
+
+    fn resolve_unnamed_groups(&self) {
+        if self.demo || !self.connected {
+            return;
+        }
+        let (Some(client), Some(db)) = (self.client.clone(), &self.archive) else {
+            return;
+        };
+        let Ok(jids) = db.list_unnamed_groups(12) else {
+            return;
+        };
+        if jids.is_empty() {
+            return;
+        }
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            for chat_jid in jids {
+                if let Ok(jid) = chat_jid.parse::<Jid>()
+                    && let Ok(meta) = client.groups().fetch_metadata(&jid).await
+                    && let Some(subject) = meta.subject.filter(|s| !s.trim().is_empty())
+                {
+                    let _ = tx.send(InternalMsg::GroupNameResolved { chat_jid, subject });
+                }
+            }
+        });
+    }
+
+    fn canonical_jid(&self, raw: &str) -> String {
+        let stripped = strip_device_suffix(raw);
+        if let Some(db) = &self.archive
+            && let Some(pn) = db.resolve_lid(&stripped)
+        {
+            return strip_device_suffix(&pn);
+        }
+        stripped
+    }
+
+    fn ingest_live(&mut self, proto: &wa::Message, info: &MessageInfo) {
+        let base = proto.get_base_message();
+        let chat_jid = self.canonical_jid(&info.source.chat.to_non_ad_string());
+        // Skip broadcast status feed to keep client strictly chat-focused.
+        if chat_jid == "status@broadcast" || chat_jid.ends_with("@newsletter") {
+            return;
+        }
+        let sender_jid = self.canonical_jid(&info.source.sender.to_non_ad_string());
+        let from_me = info.source.is_from_me;
+
+        if !info.push_name.is_empty()
+            && !from_me
+            && let Some(db) = &self.archive
+        {
+            let _ = db.upsert_push_name(&sender_jid, &info.push_name);
+        }
+
+        // Protocol updates: remote revoke ("delete for everyone") and remote edit sync.
+        if let Some(pm) = base.protocol_message.as_option() {
+            let target_id = pm
+                .key
+                .as_option()
+                .and_then(|k| k.id.as_deref())
+                .filter(|id| !id.is_empty());
+            if let Some(target_id) = target_id {
+                match pm.r#type {
+                    Some(wa::message::protocol_message::Type::REVOKE) => {
+                        if let Some(db) = &self.archive
+                            && db.revoke_message(&chat_jid, target_id).unwrap_or(false)
+                        {
+                            self.emit(UiEvent::MessageRevoked {
+                                chat_jid: chat_jid.clone(),
+                                msg_id: target_id.to_owned(),
+                            });
+                        }
+                        return;
+                    }
+                    Some(wa::message::protocol_message::Type::MESSAGE_EDIT) => {
+                        if let Some(edited_msg) = pm.edited_message.as_option()
+                            && let Some(new_body) = extract_edited_text(edited_msg)
+                            && let Some(db) = &self.archive
+                            && db
+                                .edit_message(&chat_jid, target_id, &new_body)
+                                .unwrap_or(false)
+                        {
+                            self.emit(UiEvent::MessageEdited {
+                                chat_jid: chat_jid.clone(),
+                                msg_id: target_id.to_owned(),
+                                new_body,
+                            });
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Reaction updates attach to target message instead of creating a new bubble.
+        if let Some(reaction) = base.reaction_message.as_option() {
+            if let Some(target_id) = reaction
+                .key
+                .as_option()
+                .and_then(|k| k.id.as_deref())
+                .filter(|id| !id.is_empty())
+            {
+                let emoji = reaction.text.as_deref().unwrap_or("");
+                if let Some(db) = &self.archive {
+                    let _ = db.add_reaction(&chat_jid, target_id, emoji);
+                }
+                self.reload_chat_tail(&chat_jid);
+            }
+            return;
+        }
+
+        let msg_id = info.id.to_string();
+        let thumbs_dir = self.data_dir.join("thumbs");
+        let Some((kind, body, quote, media, raw_proto, edited)) =
+            extract_message_fields(base, proto, &msg_id, &thumbs_dir)
+        else {
+            return;
+        };
+
+        let sender_name = if from_me {
+            "Saya".to_owned()
+        } else if let Some(saved_or_known) =
+            self.archive.as_ref().and_then(|db| db.contact_name(&sender_jid))
+        {
+            saved_or_known
+        } else if !info.push_name.is_empty() {
+            info.push_name.to_string()
+        } else {
+            short_jid(&sender_jid)
+        };
+
+        let msg = ChatMessage {
+            id: msg_id,
+            chat_jid: chat_jid.clone(),
+            sender_jid,
+            sender_name,
+            from_me,
+            ts: info.timestamp.as_secs(),
+            kind,
+            body,
+            quote,
+            reactions: String::new(),
+            media,
+            status: MessageStatus::Sent,
+            edited,
+            deleted: false,
+        };
+
+        if let Some(db) = &self.archive {
+            let _ = db.upsert_message(&msg, raw_proto.as_deref(), !from_me);
+        }
+        // Clear typing indicator once a real message arrives from that chat.
+        if !from_me {
+            self.emit(UiEvent::ChatTyping {
+                chat_jid: chat_jid.clone(),
+                actor: None,
+                activity: TypingActivity::Idle,
+            });
+        }
+        let chat_name = self
+            .archive
+            .as_ref()
+            .map(|db| db.chat_name(&chat_jid))
+            .unwrap_or_else(|| short_jid(&chat_jid));
+        self.emit(UiEvent::MessageIncoming {
+            chat_jid,
+            chat_name,
+            message: msg,
+            notify: !from_me,
+        });
+    }
+
+    async fn send_text(&mut self, chat_jid: String, text: String, reply_to: Option<Quote>) {
+        if self.demo {
+            let msg = ChatMessage {
+                id: format!("local-{}", now_unix()),
+                chat_jid: chat_jid.clone(),
+                sender_jid: self.me_jid.clone(),
+                sender_name: "Saya".into(),
+                from_me: true,
+                ts: now_unix(),
+                kind: MessageKind::Text,
+                body: text,
+                quote: reply_to,
+                reactions: String::new(),
+                media: None,
+                status: MessageStatus::Delivered,
+                edited: false,
+                deleted: false,
+            };
+            if let Some(db) = &self.archive {
+                let _ = db.upsert_message(&msg, None, false);
+            }
+            let chat_name = self
+                .archive
+                .as_ref()
+                .map(|db| db.chat_name(&chat_jid))
+                .unwrap_or_else(|| short_jid(&chat_jid));
+            self.emit(UiEvent::MessageIncoming {
+                chat_jid,
+                chat_name,
+                message: msg,
+                notify: false,
+            });
+            self.emit_chats("");
+            return;
+        }
+
+        let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>()) else {
+            self.emit(UiEvent::Error(
+                "Tidak dapat mengirim pesan: belum terhubung ke WhatsApp.".into(),
+            ));
+            return;
+        };
+
+        let context = reply_to.as_ref().map(|q| {
+            let mut ctx = wa::ContextInfo::default();
+            ctx.stanza_id = Some(q.id.clone());
+            ctx.quoted_message = MessageField::some(wa::Message::text(q.preview.clone()));
+            ctx
+        });
+        let wa_msg = match context {
+            Some(ctx) => wa::Message::text_with_context(text.clone(), ctx),
+            None => wa::Message::text(text.clone()),
+        };
+
+        let msg_id = client.generate_message_id().into_string();
+        let row = ChatMessage {
+            id: msg_id.clone(),
+            chat_jid: chat_jid.clone(),
+            sender_jid: self.me_jid.clone(),
+            sender_name: "Saya".into(),
+            from_me: true,
+            ts: now_unix(),
+            kind: MessageKind::Text,
+            body: text,
+            quote: reply_to,
+            reactions: String::new(),
+            media: None,
+            status: MessageStatus::Pending,
+            edited: false,
+            deleted: false,
+        };
+        if let Some(db) = &self.archive {
+            let _ = db.upsert_message(&row, None, false);
+        }
+        let chat_name = self
+            .archive
+            .as_ref()
+            .map(|db| db.chat_name(&chat_jid))
+            .unwrap_or_else(|| short_jid(&chat_jid));
+        self.emit(UiEvent::MessageIncoming {
+            chat_jid: chat_jid.clone(),
+            chat_name,
+            message: row,
+            notify: false,
+        });
+        self.emit_chats("");
+
+        let err_tx = self.event_tx.clone();
+        let waker = Arc::clone(&self.waker);
+        tokio::spawn(async move {
+            let send_res = async {
+                let id_obj =
+                    whatsapp_rust::MessageId::new(&msg_id).map_err(|e| e.to_string())?;
+                let opts = SendOptions::default().with_message_id(id_obj);
+                client
+                    .send(whatsapp_rust::SendRequest::new(&jid, wa_msg).with_options(opts))
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            .await;
+            if let Err(err) = send_res {
+                let _ = err_tx.send(UiEvent::Error(format!("Gagal mengirim pesan: {err}")));
+                waker();
+            }
+        });
+    }
+
+    async fn send_file(&mut self, chat_jid: String, path: PathBuf, caption: String) {
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        let (mime, is_image) = safety::classify_upload_file(&path);
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(b) => b,
+            Err(err) => {
+                self.emit(UiEvent::Error(format!("Gagal membaca file: {err}")));
+                return;
+            }
+        };
+        let size = bytes.len() as u64;
+        if size > MAX_DOWNLOAD_BYTES {
+            self.emit(UiEvent::Error(
+                "Ukuran file melebihi batas 100 MB.".into(),
+            ));
+            return;
+        }
+
+        if self.demo {
+            let msg = ChatMessage {
+                id: format!("file-{}", now_unix()),
+                chat_jid: chat_jid.clone(),
+                sender_jid: self.me_jid.clone(),
+                sender_name: "Saya".into(),
+                from_me: true,
+                ts: now_unix(),
+                kind: if is_image {
+                    MessageKind::Image
+                } else {
+                    MessageKind::Document
+                },
+                body: caption,
+                quote: None,
+                reactions: String::new(),
+                media: Some(MediaMeta {
+                    file_name: Some(file_name),
+                    mime: Some(mime.into()),
+                    size: Some(size),
+                    local_path: Some(path),
+                    thumb_path: None,
+                    has_download_key: false,
+                }),
+                status: MessageStatus::Delivered,
+                edited: false,
+                deleted: false,
+            };
+            let _ = self.internal_tx.send(InternalMsg::SentFile {
+                chat_jid,
+                result: Ok(msg),
+            });
+            return;
+        }
+
+        let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>()) else {
+            self.emit(UiEvent::Error(
+                "Tidak dapat mengirim file: belum terhubung ke WhatsApp.".into(),
+            ));
+            return;
+        };
+        let me_jid = self.me_jid.clone();
+        let tx = self.internal_tx.clone();
+        self.emit(UiEvent::StatusNotice(format!("Mengunggah {file_name}...")));
+
+        tokio::spawn(async move {
+            let result = async {
+                let media_type = if is_image {
+                    MediaType::Image
+                } else {
+                    MediaType::Document
+                };
+                let upload = client
+                    .upload(bytes, media_type, UploadOptions::default())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let wa_msg = if is_image {
+                    let mut opts = ImageOptions::default().with_mimetype(mime.to_owned());
+                    if !caption.is_empty() {
+                        opts = opts.with_caption(caption.clone());
+                    }
+                    image_message(upload, opts)
+                } else {
+                    let mut opts = DocumentOptions::default()
+                        .with_mimetype(mime.to_owned())
+                        .with_file_name(file_name.clone())
+                        .with_title(file_name.clone());
+                    if !caption.is_empty() {
+                        opts = opts.with_caption(caption.clone());
+                    }
+                    document_message(upload, opts)
+                };
+                let msg_id = client.generate_message_id().into_string();
+                let id_obj =
+                    whatsapp_rust::MessageId::new(&msg_id).map_err(|e| e.to_string())?;
+                client
+                    .send(
+                        whatsapp_rust::SendRequest::new(&jid, wa_msg)
+                            .with_options(SendOptions::default().with_message_id(id_obj)),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(ChatMessage {
+                    id: msg_id,
+                    chat_jid: chat_jid.clone(),
+                    sender_jid: me_jid,
+                    sender_name: "Saya".into(),
+                    from_me: true,
+                    ts: now_unix(),
+                    kind: if is_image {
+                        MessageKind::Image
+                    } else {
+                        MessageKind::Document
+                    },
+                    body: caption,
+                    quote: None,
+                    reactions: String::new(),
+                    media: Some(MediaMeta {
+                        file_name: Some(file_name),
+                        mime: Some(mime.into()),
+                        size: Some(size),
+                        local_path: Some(path),
+                        thumb_path: None,
+                        has_download_key: false,
+                    }),
+                    status: MessageStatus::Sent,
+                    edited: false,
+                    deleted: false,
+                })
+            }
+            .await;
+            let _ = tx.send(InternalMsg::SentFile { chat_jid, result });
+        });
+    }
+
+    async fn send_reaction(
+        &mut self,
+        chat_jid: String,
+        msg_id: String,
+        sender_jid: String,
+        from_me: bool,
+        emoji: String,
+    ) {
+        if let Some(db) = &self.archive {
+            let _ = db.add_reaction(&chat_jid, &msg_id, &emoji);
+        }
+        self.reload_chat_tail(&chat_jid);
+
+        if self.demo {
+            return;
+        }
+        let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>()) else {
+            return;
+        };
+        let mut key = wa::MessageKey::default();
+        key.remote_jid = Some(chat_jid.clone());
+        key.id = Some(msg_id);
+        key.from_me = Some(from_me);
+        if jid.is_group() && !from_me && !sender_jid.is_empty() {
+            key.participant = Some(sender_jid);
+        }
+        let mut reaction = wa::message::ReactionMessage::default();
+        reaction.key = MessageField::some(key);
+        reaction.text = Some(emoji);
+        reaction.sender_timestamp_ms = Some(now_unix() * 1000);
+        let mut wa_msg = wa::Message::default();
+        wa_msg.reaction_message = MessageField::some(reaction);
+
+        tokio::spawn(async move {
+            let _ = client
+                .send(whatsapp_rust::SendRequest::new(&jid, wa_msg))
+                .await;
+        });
+    }
+
+    async fn edit_message(&mut self, chat_jid: String, msg_id: String, new_text: String) {
+        if self.demo {
+            let _ = self.internal_tx.send(InternalMsg::Edited {
+                chat_jid,
+                msg_id,
+                new_text,
+                result: Ok(()),
+            });
+            return;
+        }
+        let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>()) else {
+            self.emit(UiEvent::Error(
+                "Tidak dapat mengedit pesan: belum terhubung ke WhatsApp.".into(),
+            ));
+            return;
+        };
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let res = client
+                .edit_message_raw(
+                    jid,
+                    msg_id.clone(),
+                    wa::Message::text(new_text.clone()),
+                    EditOptions::default(),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(InternalMsg::Edited {
+                chat_jid,
+                msg_id,
+                new_text,
+                result: res,
+            });
+        });
+    }
+
+    async fn delete_message_for_everyone(&mut self, chat_jid: String, msg_id: String) {
+        if self.demo {
+            let _ = self.internal_tx.send(InternalMsg::Revoked {
+                chat_jid,
+                msg_id,
+                result: Ok(()),
+            });
+            return;
+        }
+        let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>()) else {
+            self.emit(UiEvent::Error(
+                "Tidak dapat menghapus pesan: belum terhubung ke WhatsApp.".into(),
+            ));
+            return;
+        };
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let res = client
+                .revoke_message_raw(jid, msg_id.clone(), RevokeType::Sender)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(InternalMsg::Revoked {
+                chat_jid,
+                msg_id,
+                result: res,
+            });
+        });
+    }
+
+    async fn delete_message_for_me(
+        &mut self,
+        chat_jid: String,
+        msg_id: String,
+        sender_jid: String,
+        from_me: bool,
+        ts: i64,
+    ) {
+        if self.demo {
+            let _ = self.internal_tx.send(InternalMsg::DeletedForMe {
+                chat_jid,
+                msg_id,
+                result: Ok(()),
+            });
+            return;
+        }
+        let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>()) else {
+            self.emit(UiEvent::Error(
+                "Tidak dapat menghapus pesan: belum terhubung ke WhatsApp.".into(),
+            ));
+            return;
+        };
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let res = async {
+                let id_obj = MessageId::new(&msg_id).map_err(|e| e.to_string())?;
+                let sender_parsed = if !from_me && jid.is_group() && !sender_jid.is_empty() {
+                    sender_jid.parse::<Jid>().ok()
+                } else {
+                    None
+                };
+                let target = MessageRef::new(&jid, id_obj, sender_parsed.as_ref(), from_me)
+                    .map_err(|e| e.to_string())?;
+                client
+                    .chat_actions()
+                    .delete_message_for_me(&target, false, (ts > 0).then_some(ts))
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            .await;
+            let _ = tx.send(InternalMsg::DeletedForMe {
+                chat_jid,
+                msg_id,
+                result: res,
+            });
+        });
+    }
+
+    fn download_media(&mut self, chat_jid: String, msg_id: String, open_after: bool) {
+        if !self.active_downloads.insert((chat_jid.clone(), msg_id.clone())) {
+            return;
+        }
+        if self.demo {
+            self.active_downloads.remove(&(chat_jid, msg_id));
+            self.emit(UiEvent::StatusNotice(
+                "Mode demo: unduh media aktif setelah menautkan akun WhatsApp.".into(),
+            ));
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.active_downloads.remove(&(chat_jid, msg_id));
+            self.emit(UiEvent::Error(
+                "Hubungkan ke WhatsApp untuk mengunduh lampiran.".into(),
+            ));
+            return;
+        };
+        let raw = self
+            .archive
+            .as_ref()
+            .and_then(|db| db.get_media_proto(&chat_jid, &msg_id).ok().flatten());
+        let Some(proto) = raw.and_then(|b| wa::Message::decode_from_slice(&b).ok()) else {
+            self.active_downloads.remove(&(chat_jid, msg_id));
+            self.emit(UiEvent::Error(
+                "Kunci unduhan lampiran tidak tersedia di arsip lokal.".into(),
+            ));
+            return;
+        };
+        let base = proto.get_base_message();
+        let (downloadable, mime, raw_name): (Box<dyn Downloadable>, String, Option<String>) =
+            if let Some(img) = base.image_message.as_option() {
+                (
+                    Box::new(img.clone()),
+                    img.mimetype.clone().unwrap_or_default(),
+                    None,
+                )
+            } else if let Some(doc) = base.document_message.as_option() {
+                (
+                    Box::new(doc.clone()),
+                    doc.mimetype.clone().unwrap_or_default(),
+                    doc.file_name.clone(),
+                )
+            } else if let Some(aud) = base.audio_message.as_option() {
+                (
+                    Box::new(aud.clone()),
+                    aud.mimetype.clone().unwrap_or_default(),
+                    None,
+                )
+            } else if let Some(vid) = base.video_message.as_option() {
+                (
+                    Box::new(vid.clone()),
+                    vid.mimetype.clone().unwrap_or_default(),
+                    None,
+                )
+            } else {
+                self.active_downloads.remove(&(chat_jid, msg_id));
+                self.emit(UiEvent::Error(
+                    "Pesan ini tidak memiliki lampiran yang dapat diunduh.".into(),
+                ));
+                return;
+            };
+
+        let ext = safety::ext_for_mime(&mime);
+        let safe_name = safety::sanitize_filename(
+            raw_name.as_deref().unwrap_or(""),
+            &format!("media-{}", &msg_id.chars().take(12).collect::<String>()),
+            ext,
+        );
+        let downloads_dir = self.data_dir.join("downloads");
+        let target = downloads_dir.join(safe_name);
+        let tx = self.internal_tx.clone();
+        self.emit(UiEvent::StatusNotice("Mengunduh lampiran...".into()));
+
+        tokio::spawn(async move {
+            let result = async {
+                std::fs::create_dir_all(&downloads_dir).map_err(|e| e.to_string())?;
+                let temp_path = target.with_extension("part");
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .read(true)
+                    .write(true)
+                    .open(&temp_path)
+                    .map_err(|e| e.to_string())?;
+                let writer = BoundedWriter {
+                    inner: file,
+                    limit: MAX_DOWNLOAD_BYTES,
+                };
+                match client
+                    .download_to_writer(downloadable.as_ref(), writer, Default::default())
+                    .await
+                {
+                    Ok(w) => {
+                        drop(w);
+                        std::fs::rename(&temp_path, &target).map_err(|e| e.to_string())?;
+                        Ok(target)
+                    }
+                    Err(err) => {
+                        let _ = std::fs::remove_file(&temp_path);
+                        Err(err.to_string())
+                    }
+                }
+            }
+            .await;
+            let _ = tx.send(InternalMsg::Downloaded {
+                chat_jid,
+                msg_id,
+                open_after,
+                result,
+            });
+        });
+    }
+
+    fn emit_chats(&self, query: &str) {
+        if let Some(db) = &self.archive
+            && let Ok(chats) = db.list_chats(query, 200)
+        {
+            self.emit(UiEvent::ChatsLoaded(chats));
+        }
+    }
+
+    fn reload_chat_tail(&self, chat_jid: &str) {
+        if let Some(db) = &self.archive
+            && let Ok((messages, has_more)) = db.load_messages(chat_jid, None, PAGE_SIZE)
+        {
+            self.emit(UiEvent::MessagesLoaded {
+                chat_jid: chat_jid.to_owned(),
+                messages,
+                prepend: false,
+                has_more,
+            });
+        }
+    }
+}
+
+struct BoundedWriter {
+    inner: std::fs::File,
+    limit: u64,
+}
+
+impl Write for BoundedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let pos = self.inner.stream_position()?;
+        if pos.saturating_add(buf.len() as u64) > self.limit {
+            return Err(io::Error::other("Ukuran lampiran melampaui batas 100 MB"));
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Seek for BoundedWriter {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+impl DownloadWriter for BoundedWriter {
+    fn truncate(&mut self, len: u64) -> io::Result<()> {
+        if len > self.limit {
+            return Err(io::Error::other("Ukuran lampiran melampaui batas 100 MB"));
+        }
+        self.inner.set_len(len)
+    }
+}
+
+fn app_version() -> wa::device_props::AppVersion {
+    let mut parts = env!("CARGO_PKG_VERSION")
+        .split('.')
+        .map(|part| part.parse::<u32>().ok());
+    let mut proto = wa::device_props::AppVersion::default();
+    proto.primary = parts.next().flatten();
+    proto.secondary = parts.next().flatten();
+    proto.tertiary = parts.next().flatten();
+    proto
+}
+
+fn strip_device_suffix(jid: &str) -> String {
+    if let Some((user_part, server)) = jid.split_once('@') {
+        let user = user_part.split(':').next().unwrap_or(user_part);
+        format!("{user}@{server}")
+    } else {
+        jid.to_owned()
+    }
+}
+
+fn extract_quote(ctx: &wa::ContextInfo) -> Option<Quote> {
+    let id = ctx.stanza_id.as_deref().filter(|s| !s.is_empty())?;
+    let sender = ctx
+        .participant
+        .as_deref()
+        .map(short_jid)
+        .unwrap_or_else(|| "Pesan".into());
+    let preview = ctx
+        .quoted_message
+        .as_option()
+        .and_then(|q| {
+            q.text_content()
+                .map(str::to_owned)
+                .or_else(|| q.image_message.as_option().map(|_| "[Foto]".into()))
+                .or_else(|| q.document_message.as_option().map(|_| "[Dokumen]".into()))
+        })
+        .unwrap_or_else(|| "Pesan dikutip".into());
+    Some(Quote {
+        id: id.to_owned(),
+        sender,
+        preview: preview.chars().take(80).collect(),
+    })
+}
+
+fn extract_edited_text(msg: &wa::Message) -> Option<String> {
+    let base = msg.get_base_message();
+    if let Some(t) = base.text_content() {
+        return Some(t.to_owned());
+    }
+    if let Some(img) = base.image_message.as_option() {
+        return Some(img.caption.clone().unwrap_or_default());
+    }
+    if let Some(doc) = base.document_message.as_option() {
+        return Some(doc.caption.clone().unwrap_or_default());
+    }
+    if let Some(vid) = base.video_message.as_option() {
+        return Some(vid.caption.clone().unwrap_or_default());
+    }
+    None
+}
+
+fn save_embedded_thumb(thumbs_dir: &Path, msg_id: &str, bytes: &[u8]) -> Option<PathBuf> {
+    if bytes.is_empty() || bytes.len() > 64 * 1024 {
+        return None;
+    }
+    let stem = safety::sanitize_filename(msg_id, "thumb", "");
+    let path = thumbs_dir.join(format!("{stem}.jpg"));
+    if path.is_file() {
+        return Some(path);
+    }
+    std::fs::create_dir_all(thumbs_dir).ok()?;
+    std::fs::write(&path, bytes).ok()?;
+    Some(path)
+}
+
+#[allow(clippy::type_complexity)]
+fn extract_message_fields(
+    base: &wa::Message,
+    full_proto: &wa::Message,
+    msg_id: &str,
+    thumbs_dir: &Path,
+) -> Option<(
+    MessageKind,
+    String,
+    Option<Quote>,
+    Option<MediaMeta>,
+    Option<Vec<u8>>,
+    bool,
+)> {
+    // Handle history-stored FutureProof editedMessage wrapper seamlessly.
+    let (effective, edited) = if let Some(inner) = full_proto
+        .edited_message
+        .as_option()
+        .and_then(|fp| fp.message.as_option())
+    {
+        if let Some(pm) = inner.protocol_message.as_option()
+            && let Some(ed) = pm.edited_message.as_option()
+        {
+            (ed.get_base_message(), true)
+        } else {
+            (inner.get_base_message(), true)
+        }
+    } else {
+        (base, false)
+    };
+
+    if let Some(text) = effective.text_content() {
+        let quote = effective
+            .extended_text_message
+            .as_option()
+            .and_then(|ext| ext.context_info.as_option())
+            .and_then(extract_quote);
+        return Some((MessageKind::Text, text.to_owned(), quote, None, None, edited));
+    }
+    if let Some(img) = effective.image_message.as_option() {
+        let quote = img.context_info.as_option().and_then(extract_quote);
+        let caption = img.caption.clone().unwrap_or_default();
+        let thumb_path = img
+            .jpeg_thumbnail
+            .as_deref()
+            .and_then(|b| save_embedded_thumb(thumbs_dir, msg_id, b));
+        let meta = MediaMeta {
+            file_name: None,
+            mime: img.mimetype.clone(),
+            size: img.file_length,
+            local_path: None,
+            thumb_path,
+            has_download_key: true,
+        };
+        return Some((
+            MessageKind::Image,
+            caption,
+            quote,
+            Some(meta),
+            Some(full_proto.encode_to_vec()),
+            edited,
+        ));
+    }
+    if let Some(doc) = effective.document_message.as_option() {
+        let quote = doc.context_info.as_option().and_then(extract_quote);
+        let caption = doc.caption.clone().unwrap_or_default();
+        let meta = MediaMeta {
+            file_name: doc.file_name.clone().or_else(|| doc.title.clone()),
+            mime: doc.mimetype.clone(),
+            size: doc.file_length,
+            local_path: None,
+            thumb_path: None,
+            has_download_key: true,
+        };
+        return Some((
+            MessageKind::Document,
+            caption,
+            quote,
+            Some(meta),
+            Some(full_proto.encode_to_vec()),
+            edited,
+        ));
+    }
+    if let Some(aud) = effective.audio_message.as_option() {
+        let quote = aud.context_info.as_option().and_then(extract_quote);
+        let meta = MediaMeta {
+            file_name: Some("pesan-suara.ogg".into()),
+            mime: aud.mimetype.clone(),
+            size: aud.file_length,
+            local_path: None,
+            thumb_path: None,
+            has_download_key: true,
+        };
+        return Some((
+            MessageKind::Audio,
+            String::new(),
+            quote,
+            Some(meta),
+            Some(full_proto.encode_to_vec()),
+            edited,
+        ));
+    }
+    if let Some(vid) = effective.video_message.as_option() {
+        let quote = vid.context_info.as_option().and_then(extract_quote);
+        let caption = vid.caption.clone().unwrap_or_default();
+        let thumb_path = vid
+            .jpeg_thumbnail
+            .as_deref()
+            .and_then(|b| save_embedded_thumb(thumbs_dir, msg_id, b));
+        let meta = MediaMeta {
+            file_name: None,
+            mime: vid.mimetype.clone(),
+            size: vid.file_length,
+            local_path: None,
+            thumb_path,
+            has_download_key: true,
+        };
+        return Some((
+            MessageKind::Video,
+            caption,
+            quote,
+            Some(meta),
+            Some(full_proto.encode_to_vec()),
+            edited,
+        ));
+    }
+    None
+}
+
+fn parse_history_chunk(compressed: &[u8], thumbs_dir: &Path) -> Result<ParsedHistory, String> {
+    let mut stream = HistorySyncStream::new(compressed, MAX_DECOMPRESSED);
+    let mut chats = Vec::new();
+    while let Some(conv) = stream.next_conversation().map_err(|e| e.to_string())? {
+        let jid = strip_device_suffix(&conv.id);
+        if jid == "status@broadcast" || jid.ends_with("@newsletter") {
+            continue;
+        }
+        let lid_jid = conv
+            .lid_jid
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(strip_device_suffix);
+        let pn_jid = conv
+            .pn_jid
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(strip_device_suffix);
+        let name = conv
+            .name
+            .clone()
+            .or_else(|| conv.display_name.clone())
+            .filter(|s| !s.trim().is_empty());
+        let unread = conv.unread_count.unwrap_or(0);
+        let mut messages = Vec::new();
+        for entry in &conv.messages {
+            let Some(info) = entry.message.as_option() else {
+                continue;
+            };
+            let Some(key) = info.key.as_option() else {
+                continue;
+            };
+            let Some(id) = key.id.as_deref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(proto) = info.message.as_option() else {
+                continue;
+            };
+            let base = proto.get_base_message();
+            let Some((kind, body, quote, media, raw_proto, edited)) =
+                extract_message_fields(base, proto, id, thumbs_dir)
+            else {
+                continue;
+            };
+            let from_me = key.from_me.unwrap_or(false);
+            let raw_sender = info
+                .participant
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| key.participant.as_deref().filter(|s| !s.is_empty()))
+                .or_else(|| key.remote_jid.as_deref().filter(|s| !s.is_empty()))
+                .unwrap_or(&jid);
+            let sender_jid = strip_device_suffix(raw_sender);
+            let sender_name = if from_me {
+                "Saya".to_owned()
+            } else if let Some(push) = info.push_name.clone().filter(|s| !s.is_empty()) {
+                push
+            } else if jid.ends_with("@g.us") && sender_jid == jid {
+                "Anggota".to_owned()
+            } else {
+                short_jid(&sender_jid)
+            };
+            let ts = info.message_timestamp.unwrap_or(0) as i64;
+            let hist_status = match info.status {
+                Some(wa::web_message_info::Status::READ)
+                | Some(wa::web_message_info::Status::PLAYED) => MessageStatus::Read,
+                Some(wa::web_message_info::Status::DELIVERY_ACK) => MessageStatus::Delivered,
+                Some(wa::web_message_info::Status::PENDING) => MessageStatus::Pending,
+                _ => MessageStatus::Sent,
+            };
+            messages.push((
+                ChatMessage {
+                    id: id.to_owned(),
+                    chat_jid: jid.clone(),
+                    sender_jid,
+                    sender_name,
+                    from_me,
+                    ts,
+                    kind,
+                    body,
+                    quote,
+                    reactions: String::new(),
+                    media,
+                    status: hist_status,
+                    edited,
+                    deleted: false,
+                },
+                raw_proto,
+            ));
+        }
+        chats.push(ParsedHistoryChat {
+            jid,
+            lid_jid,
+            pn_jid,
+            name,
+            unread,
+            messages,
+        });
+    }
+    let rem = stream.remainder().map_err(|e| e.to_string())?;
+    let push_names = rem
+        .pushnames
+        .iter()
+        .filter_map(|p| Some((strip_device_suffix(p.id.as_deref()?), p.pushname.clone()?)))
+        .collect();
+    let lids = rem
+        .phone_number_to_lid_mappings
+        .iter()
+        .filter_map(|m| {
+            Some((
+                strip_device_suffix(m.lid_jid.as_deref()?),
+                strip_device_suffix(m.pn_jid.as_deref()?),
+            ))
+        })
+        .collect();
+    Ok(ParsedHistory {
+        chats,
+        push_names,
+        lids,
+    })
+}
+
+/// Creates a tiny (160x100) demo BMP image in the demo folder so `--demo` shows inline photo thumbnails.
+fn ensure_demo_sample_image(data_dir: &Path) -> Option<PathBuf> {
+    let path = data_dir.join("demo-wireframe.bmp");
+    if path.is_file() {
+        return Some(path);
+    }
+    std::fs::create_dir_all(data_dir).ok()?;
+    let (w, h) = (160u32, 100u32);
+    let row_bytes = w * 3;
+    let pixel_bytes = row_bytes * h;
+    let file_size = 54 + pixel_bytes;
+    let mut bmp = Vec::with_capacity(file_size as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&(w as i32).to_le_bytes());
+    bmp.extend_from_slice(&(h as i32).to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&24u16.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&pixel_bytes.to_le_bytes());
+    bmp.extend_from_slice(&2835i32.to_le_bytes());
+    bmp.extend_from_slice(&2835i32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    for y in 0..h {
+        let v = (h - 1 - y) as f32 / h as f32;
+        for x in 0..w {
+            let u = x as f32 / w as f32;
+            let in_card = u > 0.10 && u < 0.90 && v > 0.14 && v < 0.86;
+            let in_bar = u > 0.16 && u < 0.56 && v > 0.28 && v < 0.42;
+            let in_bar2 = u > 0.16 && u < 0.78 && v > 0.52 && v < 0.66;
+            let (r, g, b) = if in_bar {
+                (0u8, 168u8, 132u8)
+            } else if in_bar2 {
+                (56u8, 72u8, 88u8)
+            } else if in_card {
+                (28u8, 36u8, 44u8)
+            } else {
+                (
+                    (12.0 + 18.0 * u) as u8,
+                    (78.0 + 90.0 * (1.0 - v)) as u8,
+                    (66.0 + 68.0 * (1.0 - v)) as u8,
+                )
+            };
+            bmp.push(b);
+            bmp.push(g);
+            bmp.push(r);
+        }
+    }
+    std::fs::write(&path, bmp).ok()?;
+    Some(path)
+}
+
+fn is_number_only(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | ' ' | '(' | ')'))
+}
+
+/// Resolves the per-user data directory (`%LOCALAPPDATA%\WhatsLite` on Windows).
+/// Automatically migrates an existing `ZapLite` data folder so previously linked sessions & chats stay intact.
+pub fn default_data_dir() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA")
+        && !local.is_empty()
+    {
+        let root = Path::new(&local);
+        let target = root.join("WhatsLite");
+        let legacy = root.join("ZapLite");
+        if !target.exists() && legacy.exists() {
+            let _ = std::fs::rename(&legacy, &target);
+        }
+        return target;
+    }
+    PathBuf::from(".whatslite-data")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_backend_boots_and_persists_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let woke = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let woke_clone = Arc::clone(&woke);
+        let mut handle = BackendHandle::spawn(
+            dir.path().to_path_buf(),
+            true,
+            Arc::new(move || {
+                woke_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+        );
+
+        std::thread::sleep(Duration::from_millis(250));
+        let initial = handle.drain_events();
+        assert!(
+            initial
+                .iter()
+                .any(|e| matches!(e, UiEvent::ChatsLoaded(chats) if chats.len() >= 4))
+        );
+
+        handle.send(BackendCmd::SendText {
+            chat_jid: "62811100001@s.whatsapp.net".into(),
+            text: "Tes kirim pesan ringan".into(),
+            reply_to: None,
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let after = handle.drain_events();
+        assert!(after.iter().any(|e| matches!(
+            e,
+            UiEvent::MessageIncoming { message, .. } if message.body == "Tes kirim pesan ringan"
+        )));
+
+        // Verify edit, revoke, and delete-for-me flow cleanly in demo mode.
+        handle.send(BackendCmd::EditMessage {
+            chat_jid: "62811100001@s.whatsapp.net".into(),
+            msg_id: "demo-2".into(),
+            new_text: "Pesan demo sudah diedit".into(),
+        });
+        handle.send(BackendCmd::DeleteMessageForEveryone {
+            chat_jid: "62811100001@s.whatsapp.net".into(),
+            msg_id: "demo-1".into(),
+        });
+        handle.send(BackendCmd::DeleteMessageForMe {
+            chat_jid: "62811100001@s.whatsapp.net".into(),
+            msg_id: "demo-3".into(),
+            sender_jid: "62811100001@s.whatsapp.net".into(),
+            from_me: false,
+            ts: 0,
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        let ops = handle.drain_events();
+        assert!(ops.iter().any(|e| matches!(
+            e,
+            UiEvent::MessageEdited { msg_id, new_body, .. }
+                if msg_id == "demo-2" && new_body == "Pesan demo sudah diedit"
+        )));
+        assert!(ops.iter().any(|e| matches!(
+            e,
+            UiEvent::MessageRevoked { msg_id, .. } if msg_id == "demo-1"
+        )));
+        assert!(ops.iter().any(|e| matches!(
+            e,
+            UiEvent::MessageDeletedLocal { msg_id, .. } if msg_id == "demo-3"
+        )));
+        handle.shutdown();
+    }
+
+    #[test]
+    #[ignore = "live network check for QR generation and Muat Ulang QR"]
+    fn live_qr_generates_and_regenerates_on_relink() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut handle = BackendHandle::spawn(dir.path().to_path_buf(), false, Arc::new(|| {}));
+
+        let wait_for_qr = |h: &BackendHandle| -> Option<usize> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while std::time::Instant::now() < deadline {
+                for ev in h.drain_events() {
+                    if let UiEvent::LinkChanged(LinkState::QrCode(payload)) = ev {
+                        return Some(payload.len());
+                    }
+                    if let UiEvent::Error(err) = ev {
+                        panic!("unexpected backend error during QR check: {err}");
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            None
+        };
+
+        let first_len = wait_for_qr(&handle).expect("initial QR code should arrive");
+        assert!(first_len > 20);
+
+        handle.send(BackendCmd::Relink {
+            reset_session: true,
+        });
+        let second_len = wait_for_qr(&handle).expect("QR code after Muat Ulang QR should arrive");
+        assert!(second_len > 20);
+        handle.shutdown();
+    }
+}

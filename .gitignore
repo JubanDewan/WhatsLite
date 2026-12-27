@@ -1,0 +1,22 @@
+# Rust build outputs
+/target/
+/installer/target/
+
+# Packaged installers & release artifacts (upload to GitHub Releases instead)
+/dist/
+
+# Local runtime data, sessions, SQLite archives, downloaded media, and logs
+.whatslite-data/
+*.db
+*.db-wal
+*.db-shm
+*.part
+*.log
+*.exe
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
