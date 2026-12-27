@@ -28,6 +28,9 @@ pub enum MessageKind {
     Video = 4,
     Other = 5,
     Sticker = 6,
+    Poll = 7,
+    Location = 8,
+    Contact = 9,
 }
 
 impl MessageKind {
@@ -39,6 +42,9 @@ impl MessageKind {
             3 => Self::Audio,
             4 => Self::Video,
             6 => Self::Sticker,
+            7 => Self::Poll,
+            8 => Self::Location,
+            9 => Self::Contact,
             _ => Self::Other,
         }
     }
@@ -51,6 +57,9 @@ impl MessageKind {
             Self::Audio => "Audio",
             Self::Video => "Video",
             Self::Sticker => "Stiker",
+            Self::Poll => "Polling",
+            Self::Location => "Lokasi",
+            Self::Contact => "Kontak",
             Self::Other => "Pesan",
         }
     }
@@ -123,6 +132,7 @@ pub enum ChatFilter {
     All,
     Unread,
     Groups,
+    Starred,
     Archived,
 }
 
@@ -235,6 +245,72 @@ pub struct GroupMember {
     pub display_name: String,
     /// User/phone segment before `@` used for WhatsApp wire `@mentions`.
     pub user_tag: String,
+    pub is_admin: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PollOptionData {
+    pub name: String,
+    pub votes: u32,
+    pub voted_by_me: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PollData {
+    pub question: String,
+    pub selectable_count: u32,
+    pub options: Vec<PollOptionData>,
+    pub total_votes: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocationData {
+    pub lat: f64,
+    pub lon: f64,
+    pub name: String,
+    pub address: String,
+}
+
+impl Eq for LocationData {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContactCardData {
+    pub display_name: String,
+    pub phone: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FavSticker {
+    pub id: String,
+    pub path: PathBuf,
+    pub created_ts: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatInfoDetails {
+    pub chat_jid: String,
+    pub description: String,
+    pub invite_link: Option<String>,
+    pub participant_count: Option<u32>,
+    pub members: Vec<GroupMember>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoicePlaybackState {
+    pub chat_jid: String,
+    pub msg_id: String,
+    pub playing: bool,
+    pub pos_ms: u32,
+    pub total_ms: u32,
+    /// Playback speed scaled by 10 (`10` = 1x, `15` = 1.5x, `20` = 2x).
+    pub speed_x10: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PickerTab {
+    #[default]
+    Emoji,
+    Stickers,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -252,6 +328,8 @@ pub struct ChatSummary {
     pub ephemeral_secs: u32,
     /// Unread incoming group messages that mentioned us (`@` badge in sidebar).
     pub unread_mentions: u32,
+    /// Cached local path to lazy-fetched profile picture thumbnail (`36x36` circular render).
+    pub avatar_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -272,6 +350,11 @@ pub struct ChatMessage {
     pub deleted: bool,
     pub view_once: bool,
     pub mentions_me: bool,
+    pub starred: bool,
+    pub forwarded: bool,
+    pub poll: Option<PollData>,
+    pub location: Option<LocationData>,
+    pub contact: Option<ContactCardData>,
 }
 
 /// Commands sent from the UI thread to the single-threaded Tokio backend.
@@ -336,11 +419,57 @@ pub enum BackendCmd {
         chat_jid: String,
         msg_id: String,
     },
+    DownloadAndPlayAudio {
+        chat_jid: String,
+        msg_id: String,
+    },
     LoadGallery {
         chat_jid: String,
         tab: GalleryTab,
     },
     LoadGroupMembers {
+        chat_jid: String,
+    },
+    ToggleStar {
+        chat_jid: String,
+        msg_id: String,
+        sender_jid: String,
+        from_me: bool,
+        starred: bool,
+    },
+    LoadStarredMessages,
+    ForwardMessage {
+        from_chat_jid: String,
+        msg_id: String,
+        to_chat_jid: String,
+    },
+    SaveFavSticker {
+        path: PathBuf,
+    },
+    RemoveFavSticker {
+        id: String,
+    },
+    LoadFavStickers,
+    SendFavSticker {
+        chat_jid: String,
+        path: PathBuf,
+    },
+    VotePoll {
+        chat_jid: String,
+        msg_id: String,
+        option_index: usize,
+    },
+    SetDisappearingTimer {
+        chat_jid: String,
+        secs: u32,
+    },
+    LoadChatInfo {
+        chat_jid: String,
+    },
+    RequestGroupInviteLink {
+        chat_jid: String,
+    },
+    FetchAvatar {
         chat_jid: String,
     },
     MarkRead {
@@ -437,6 +566,32 @@ pub enum UiEvent {
     GroupMembersLoaded {
         chat_jid: String,
         members: Vec<GroupMember>,
+    },
+    MessageStarred {
+        chat_jid: String,
+        msg_id: String,
+        starred: bool,
+    },
+    StarredMessagesLoaded(Vec<ChatMessage>),
+    FavStickersLoaded(Vec<FavSticker>),
+    PollUpdated {
+        chat_jid: String,
+        msg_id: String,
+        poll: PollData,
+    },
+    ChatInfoLoaded(ChatInfoDetails),
+    GroupInviteLinkReady {
+        chat_jid: String,
+        url: String,
+    },
+    AvatarReady {
+        chat_jid: String,
+        path: PathBuf,
+    },
+    AudioReadyToPlay {
+        chat_jid: String,
+        msg_id: String,
+        path: PathBuf,
     },
     AppearanceLoaded(AppearanceConfig),
     OpenChatRequested(String),
@@ -617,6 +772,61 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Formats milliseconds as `M:SS` (e.g. `0:04`, `1:23`) for voice note players.
+pub fn format_duration_ms(ms: u32) -> String {
+    let total_secs = ms / 1000;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins}:{secs:02}")
+}
+
+/// Extracts up to 2 crisp uppercase initials from a contact/group name for fallback avatars.
+pub fn name_initials(name: &str) -> String {
+    let mut out = String::new();
+    for word in name.split_whitespace() {
+        if let Some(ch) = word.chars().find(|c| c.is_alphanumeric()) {
+            for up in ch.to_uppercase() {
+                out.push(up);
+            }
+            if out.chars().count() >= 2 {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        "?".into()
+    } else {
+        out
+    }
+}
+
+/// Parses the primary phone number from a WhatsApp vCard string (`TEL;...waid=628...:+628...`).
+pub fn extract_vcard_phone(vcard: &str) -> String {
+    for line in vcard.lines() {
+        let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("TEL") {
+            if let Some(pos) = upper.find("WAID=") {
+                let rest = &trimmed[pos + 5..];
+                let digits: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if digits.len() >= 7 {
+                    return format!("+{digits}");
+                }
+            }
+            if let Some((_, val)) = trimmed.split_once(':') {
+                let cleaned = val.trim();
+                if !cleaned.is_empty() {
+                    return cleaned.to_owned();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 /// Formats a WhatsApp disappearing-message timer duration concisely in Indonesian.
 pub fn format_ephemeral_duration(secs: u32) -> String {
     if secs == 0 {
@@ -706,5 +916,14 @@ mod tests {
         assert_eq!(format_ephemeral_duration(86_400), "24 jam");
         assert_eq!(format_ephemeral_duration(604_800), "7 hari");
         assert_eq!(format_ephemeral_duration(7_776_000), "90 hari");
+    }
+
+    #[test]
+    fn vcard_phone_and_initials_extract_cleanly() {
+        let vc = "BEGIN:VCARD\nFN:Andi Pratama\nTEL;type=CELL;waid=62811100004:+62 811-1000-04\nEND:VCARD";
+        assert_eq!(extract_vcard_phone(vc), "+62811100004");
+        assert_eq!(name_initials("Budi Santoso"), "BS");
+        assert_eq!(name_initials("[G] Tim Produk"), "GT");
+        assert_eq!(format_duration_ms(83_400), "1:23");
     }
 }

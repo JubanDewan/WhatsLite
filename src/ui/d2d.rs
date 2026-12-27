@@ -46,6 +46,8 @@ use crate::ui::wic;
 
 /// Strict upper bound on decoded thumbnail bitmaps kept in RAM (5–10 range requested by user).
 pub const MAX_THUMB_CACHE: usize = 8;
+/// Strict upper bound on circular sidebar avatars in RAM (32 * 48x48 * 4 ≈ 294 KB total).
+pub const MAX_AVATAR_CACHE: usize = 32;
 
 #[derive(Clone, Copy, Debug)]
 pub enum TextStyle {
@@ -103,8 +105,12 @@ pub struct D2dRenderer {
     fmt_code: IDWriteTextFormat,
     thumbs: Vec<ThumbEntry>,
     failed_thumbs: HashSet<PathBuf>,
+    avatars: Vec<ThumbEntry>,
+    failed_avatars: HashSet<PathBuf>,
     wallpaper: Option<WallpaperEntry>,
     failed_wallpaper: Option<PathBuf>,
+    lightbox: Option<WallpaperEntry>,
+    failed_lightbox: Option<PathBuf>,
     lru_clock: u64,
 }
 
@@ -135,8 +141,12 @@ impl D2dRenderer {
                 fmt_code: formats.6,
                 thumbs: Vec::with_capacity(MAX_THUMB_CACHE),
                 failed_thumbs: HashSet::new(),
+                avatars: Vec::with_capacity(MAX_AVATAR_CACHE),
+                failed_avatars: HashSet::new(),
                 wallpaper: None,
                 failed_wallpaper: None,
+                lightbox: None,
+                failed_lightbox: None,
                 lru_clock: 0,
             })
         }
@@ -166,6 +176,18 @@ impl D2dRenderer {
     pub fn clear_wallpaper_cache(&mut self) {
         self.wallpaper = None;
         self.failed_wallpaper = None;
+    }
+
+    /// Releases cached circular sidebar avatars (called on tray hide or account reset).
+    pub fn clear_avatar_cache(&mut self) {
+        self.avatars.clear();
+        self.failed_avatars.clear();
+    }
+
+    /// Releases the single full-resolution Lightbox photo bitmap immediately when Lightbox closes.
+    pub fn clear_lightbox_cache(&mut self) {
+        self.lightbox = None;
+        self.failed_lightbox = None;
     }
 
     /// Renders a frame into a 32-bit DIB offscreen DC with Direct2D/DirectWrite and blits once to `hdc`.
@@ -225,7 +247,9 @@ impl D2dRenderer {
                     && let Ok((rt, brush, link_brush)) = create_dc_target(&self.d2d_factory)
                 {
                     self.thumbs.clear();
+                    self.avatars.clear();
                     self.wallpaper = None;
+                    self.lightbox = None;
                     self.rt = rt;
                     self.brush = brush;
                     self.link_brush = link_brush;
@@ -364,6 +388,110 @@ impl D2dRenderer {
         true
     }
 
+    fn get_or_load_avatar_index(&mut self, path: &Path, size: u32) -> Option<usize> {
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        let clock = self.lru_clock;
+        if let Some(idx) = self.avatars.iter().position(|a| a.path == path) {
+            self.avatars[idx].last_used = clock;
+            return Some(idx);
+        }
+        if self.failed_avatars.contains(path) {
+            return None;
+        }
+        let Some(decoded) = wic::decode_circular_avatar(path, size) else {
+            if self.failed_avatars.len() >= 128 {
+                self.failed_avatars.clear();
+            }
+            self.failed_avatars.insert(path.to_path_buf());
+            return None;
+        };
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let bsize = D2D_SIZE_U {
+            width: decoded.width,
+            height: decoded.height,
+        };
+        let Ok(bitmap) = (unsafe {
+            self.rt.CreateBitmap(
+                bsize,
+                Some(decoded.pixels.as_ptr().cast()),
+                decoded.width * 4,
+                &props,
+            )
+        }) else {
+            return None;
+        };
+        if self.avatars.len() >= MAX_AVATAR_CACHE
+            && let Some((evict_idx, _)) = self
+                .avatars
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+        {
+            self.avatars.swap_remove(evict_idx);
+        }
+        self.avatars.push(ThumbEntry {
+            path: path.to_path_buf(),
+            bitmap,
+            width: decoded.width,
+            height: decoded.height,
+            last_used: clock,
+        });
+        Some(self.avatars.len() - 1)
+    }
+
+    fn ensure_lightbox(&mut self, path: &Path) -> bool {
+        if let Some(lb) = &self.lightbox
+            && lb.path == path
+        {
+            return true;
+        }
+        if self.failed_lightbox.as_deref() == Some(path) {
+            return false;
+        }
+        let Some(decoded) = wic::decode_thumbnail(path, 1920, 1200) else {
+            self.lightbox = None;
+            self.failed_lightbox = Some(path.to_path_buf());
+            return false;
+        };
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let bsize = D2D_SIZE_U {
+            width: decoded.width,
+            height: decoded.height,
+        };
+        let Ok(bitmap) = (unsafe {
+            self.rt.CreateBitmap(
+                bsize,
+                Some(decoded.pixels.as_ptr().cast()),
+                decoded.width * 4,
+                &props,
+            )
+        }) else {
+            return false;
+        };
+        self.failed_lightbox = None;
+        self.lightbox = Some(WallpaperEntry {
+            path: path.to_path_buf(),
+            bitmap,
+            width: decoded.width,
+            height: decoded.height,
+        });
+        true
+    }
+
     fn build_rich_layout(
         &self,
         rich: &RichText,
@@ -478,6 +606,11 @@ impl<'a> FrameCanvas<'a> {
                     .DrawRoundedRectangle(&rr, &self.renderer.brush, 1.0, None);
             }
         }
+    }
+
+    pub fn draw_circle(&mut self, r: RECT, fill: COLORREF, border: COLORREF) {
+        let radius = ((r.right - r.left).min(r.bottom - r.top).max(2) as f32) * 0.5;
+        self.rounded_card(r, fill, border, radius);
     }
 
     pub fn hline(&mut self, x1: i32, x2: i32, y: i32, color: COLORREF) {
@@ -657,6 +790,73 @@ impl<'a> FrameCanvas<'a> {
             );
         }
         true
+    }
+
+    /// Draws a circular contact/group avatar from the dedicated 32-slot (~294 KB) LRU cache.
+    pub fn draw_avatar(&mut self, path: &Path, dest: RECT) -> bool {
+        let dw = dest.right - dest.left;
+        let dh = dest.bottom - dest.top;
+        if dw <= 0 || dh <= 0 {
+            return false;
+        }
+        let Some(idx) = self.renderer.get_or_load_avatar_index(path, 48) else {
+            return false;
+        };
+        let entry = &self.renderer.avatars[idx];
+        let draw_rect = to_d2d_rect(dest);
+        unsafe {
+            self.renderer.rt.DrawBitmap(
+                &entry.bitmap,
+                Some(&draw_rect),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        true
+    }
+
+    /// Draws the single active Lightbox photo centered inside `viewport` with zoom & pan.
+    pub fn draw_lightbox_image(
+        &mut self,
+        path: &Path,
+        viewport: RECT,
+        zoom_pct: u16,
+        pan_x: i32,
+        pan_y: i32,
+    ) -> Option<(u32, u32)> {
+        let vw = (viewport.right - viewport.left).max(1);
+        let vh = (viewport.bottom - viewport.top).max(1);
+        if !self.renderer.ensure_lightbox(path) {
+            return None;
+        }
+        let lb = self.renderer.lightbox.as_ref()?;
+        let (base_w, base_h) = wic::fit_dimensions(lb.width, lb.height, vw as u32, vh as u32);
+        let zoom = (zoom_pct.clamp(50, 300) as f32) / 100.0;
+        let draw_w = (base_w as f32) * zoom;
+        let draw_h = (base_h as f32) * zoom;
+        let cx = (viewport.left + viewport.right) as f32 * 0.5 + pan_x as f32;
+        let cy = (viewport.top + viewport.bottom) as f32 * 0.5 + pan_y as f32;
+        let dst = D2D_RECT_F {
+            left: cx - draw_w * 0.5,
+            top: cy - draw_h * 0.5,
+            right: cx + draw_w * 0.5,
+            bottom: cy + draw_h * 0.5,
+        };
+        let dims = (lb.width, lb.height);
+        self.push_clip(viewport);
+        unsafe {
+            let lb = self.renderer.lightbox.as_ref().unwrap();
+            self.renderer.rt.DrawBitmap(
+                &lb.bitmap,
+                Some(&dst),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        self.pop_clip();
+        Some(dims)
     }
 
     /// Draws Unicode text with native Windows full-color Segoe UI Emoji support.

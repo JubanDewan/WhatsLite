@@ -3,7 +3,7 @@
 ; Note: packaging\build-installer.ps1 builds the self-contained native Rust installer without needing Inno Setup.
 
 #define MyAppName "WhatsLite"
-#define MyAppVersion "0.5.0"
+#define MyAppVersion "0.6.0"
 #define MyAppPublisher "WhatsLite"
 #define MyAppExeName "whatslite.exe"
 

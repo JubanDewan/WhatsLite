@@ -7,9 +7,9 @@ pub mod theme;
 pub mod tray;
 pub mod wic;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -45,15 +45,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
+use crate::audio::VoicePlayer;
 use crate::backend::BackendHandle;
 use crate::model::{
-    AppearanceConfig, BackendCmd, ChatFilter, ChatMessage, ChatSummary, EditTarget, GalleryItem,
-    GalleryTab, GroupMember, LinkState, MessageKind, PAGE_SIZE, PendingFile, Quote, ThemeMode,
-    TypingActivity, UiEvent, WallpaperKind,
+    AppearanceConfig, BackendCmd, ChatFilter, ChatInfoDetails, ChatMessage, ChatSummary,
+    EditTarget, FavSticker, GalleryItem, GalleryTab, GroupMember, LinkState, MessageKind,
+    PAGE_SIZE, PendingFile, PickerTab, Quote, ThemeMode, TypingActivity, UiEvent, WallpaperKind,
 };
 use crate::ui::d2d::D2dRenderer;
 use crate::ui::paint::{
-    FrameLayout, PaintState, UiAction, compute_child_rects, paint_window, scale,
+    FrameLayout, PICKER_EMOJIS, PaintState, UiAction, compute_child_rects, paint_window, scale,
 };
 use crate::ui::theme::{ACCENT_PRESETS, GdiResources, Palette, to_wide};
 use crate::ui::tray::{TrayIcon, WM_TRAY_CALLBACK};
@@ -80,6 +81,7 @@ const WM_APP_NEWCHAT_SUBMIT: u32 = WM_APP + 20;
 const WM_APP_MENTION_UP: u32 = WM_APP + 21;
 const WM_APP_MENTION_DOWN: u32 = WM_APP + 22;
 const WM_APP_MENTION_ACCEPT: u32 = WM_APP + 23;
+const WM_APP_VOICE_UPDATE: u32 = WM_APP + 24;
 
 const EM_GETSEL: u32 = 0x00B0;
 const EM_SETSEL: u32 = 0x00B1;
@@ -108,10 +110,15 @@ const MENU_MEDIA: u32 = 2003;
 const MENU_EDIT: u32 = 2004;
 const MENU_DELETE_ME: u32 = 2005;
 const MENU_DELETE_ALL: u32 = 2006;
+const MENU_STAR: u32 = 2007;
+const MENU_FORWARD: u32 = 2008;
+const MENU_SAVE_STICKER: u32 = 2009;
 const MENU_REACT_THUMBS: u32 = 2010;
 const MENU_REACT_HEART: u32 = 2011;
 const MENU_REACT_LAUGH: u32 = 2012;
 const MENU_REACT_PRAY: u32 = 2013;
+const MENU_REACT_OTHER: u32 = 2014;
+const MENU_REMOVE_FAV_STICKER: u32 = 2020;
 
 const CHAT_MENU_PIN: u32 = 2101;
 const CHAT_MENU_MUTE: u32 = 2102;
@@ -184,6 +191,9 @@ struct AppState {
     gallery_tab: GalleryTab,
     gallery_items: Vec<GalleryItem>,
     gallery_scroll: i32,
+    info_open: bool,
+    chat_info: Option<ChatInfoDetails>,
+    info_scroll: i32,
     group_members: Vec<GroupMember>,
     mention_candidates: Vec<GroupMember>,
     mention_selected: usize,
@@ -195,6 +205,8 @@ struct AppState {
     has_more_messages: bool,
     loading_older: bool,
     search_hits: Option<Vec<ChatMessage>>,
+    starred_hits: Option<Vec<ChatMessage>>,
+    pending_jump_msg_id: Option<String>,
     drafts: HashMap<String, String>,
     reply_to: Option<Quote>,
     edit_target: Option<EditTarget>,
@@ -211,6 +223,21 @@ struct AppState {
     layout: FrameLayout,
     suppress_search_event: bool,
     suppress_composer_event: bool,
+    // v0.6.0 state
+    voice: VoicePlayer,
+    voice_error: Arc<Mutex<Option<String>>>,
+    picker_open: bool,
+    picker_tab: PickerTab,
+    picker_reaction_target: Option<(String, String, String, bool)>,
+    fav_stickers: Vec<FavSticker>,
+    fav_stickers_loaded: bool,
+    forward_target: Option<(String, String, String)>,
+    forward_scroll: i32,
+    lightbox_path: Option<PathBuf>,
+    lightbox_zoom: u16,
+    lightbox_pan: (i32, i32),
+    lightbox_drag: Option<(i32, i32, i32, i32)>,
+    requested_avatars: HashSet<String>,
 }
 
 impl AppState {
@@ -229,6 +256,7 @@ impl AppState {
 
     fn sync_child_controls(&mut self) {
         let show_pairing = self.show_pairing_screen();
+        let modal_open = self.lightbox_path.is_some() || self.forward_target.is_some();
         let rects = compute_child_rects(
             self.width,
             self.height,
@@ -238,7 +266,8 @@ impl AppState {
             self.sidebar_hidden,
             self.inchat_search_open,
             self.new_chat_open,
-            self.gallery_open,
+            self.gallery_open || self.info_open,
+            modal_open,
         );
         // SAFETY: child HWNDs belong to this window and remain valid until WM_DESTROY.
         unsafe {
@@ -312,6 +341,7 @@ impl AppState {
                 }
                 UiEvent::ChatsLoaded(chats) => {
                     self.chats = chats;
+                    self.queue_visible_avatars();
                     if self.active_chat.is_none()
                         && !self.show_pairing_screen()
                         && let Some(first) = self.chats.first()
@@ -347,6 +377,16 @@ impl AppState {
                             self.messages = messages;
                             if was_empty {
                                 self.msg_scroll = 0;
+                            }
+                        }
+                        if let Some(target_id) = self.pending_jump_msg_id.clone()
+                            && let Some(pos) = self.messages.iter().position(|m| m.id == target_id)
+                        {
+                            self.pending_jump_msg_id = None;
+                            self.highlight_msg_id = Some(target_id);
+                            let _ = pos;
+                            unsafe {
+                                SetTimer(self.hwnd, ID_TIMER_HIGHLIGHT, 1800, None);
                             }
                         }
                         self.queue_visible_stickers();
@@ -536,6 +576,74 @@ impl AppState {
                         self.group_members = members;
                         self.update_mention_candidates();
                     }
+                }
+                UiEvent::MessageStarred {
+                    chat_jid,
+                    msg_id,
+                    starred,
+                } => {
+                    if self.active_chat.as_deref() == Some(chat_jid.as_str())
+                        && let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id)
+                    {
+                        m.starred = starred;
+                    }
+                    if self.chat_filter == ChatFilter::Starred {
+                        self.backend.send(BackendCmd::LoadStarredMessages);
+                    }
+                }
+                UiEvent::StarredMessagesLoaded(items) => {
+                    self.starred_hits = Some(items);
+                }
+                UiEvent::FavStickersLoaded(stickers) => {
+                    self.fav_stickers = stickers;
+                    self.fav_stickers_loaded = true;
+                }
+                UiEvent::PollUpdated {
+                    chat_jid,
+                    msg_id,
+                    poll,
+                } => {
+                    if self.active_chat.as_deref() == Some(chat_jid.as_str())
+                        && let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id)
+                    {
+                        m.poll = Some(poll);
+                    }
+                }
+                UiEvent::ChatInfoLoaded(info) => {
+                    if self.info_open && self.active_chat.as_deref() == Some(info.chat_jid.as_str())
+                    {
+                        self.chat_info = Some(info);
+                    }
+                }
+                UiEvent::GroupInviteLinkReady { chat_jid, url } => {
+                    if let Some(info) = self.chat_info.as_mut()
+                        && info.chat_jid == chat_jid
+                    {
+                        info.invite_link = Some(url.clone());
+                    }
+                    if dialogs::copy_to_clipboard(self.hwnd, &url) {
+                        self.notice = Some((format!("Link undangan grup disalin: {url}"), false));
+                    } else {
+                        self.notice = Some((format!("Link undangan grup: {url}"), false));
+                    }
+                }
+                UiEvent::AvatarReady { chat_jid, path } => {
+                    if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
+                        chat.avatar_path = Some(path);
+                    }
+                }
+                UiEvent::AudioReadyToPlay {
+                    chat_jid,
+                    msg_id,
+                    path,
+                } => {
+                    if self.active_chat.as_deref() == Some(chat_jid.as_str())
+                        && let Some(msg) = self.messages.iter_mut().find(|m| m.id == msg_id)
+                        && let Some(media) = &mut msg.media
+                    {
+                        media.local_path = Some(path.clone());
+                    }
+                    self.start_voice_playback(chat_jid, msg_id, path);
                 }
                 UiEvent::AppearanceLoaded(cfg) => {
                     self.appearance = cfg;
@@ -755,6 +863,12 @@ impl AppState {
             self.gallery_items.clear();
             self.gallery_scroll = 0;
         }
+        if self.info_open {
+            self.chat_info = None;
+            self.info_scroll = 0;
+        }
+        self.picker_open = false;
+        self.picker_reaction_target = None;
 
         let restored_draft = self.drafts.get(&jid).cloned().unwrap_or_default();
         self.set_composer_text_silently(&restored_draft);
@@ -778,6 +892,11 @@ impl AppState {
             self.backend.send(BackendCmd::LoadGallery {
                 chat_jid: jid.clone(),
                 tab: self.gallery_tab,
+            });
+        }
+        if self.info_open {
+            self.backend.send(BackendCmd::LoadChatInfo {
+                chat_jid: jid.clone(),
             });
         }
         self.backend.send(BackendCmd::MarkRead { chat_jid: jid });
@@ -821,6 +940,11 @@ impl AppState {
             self.close_gallery();
             return;
         }
+        if self.info_open {
+            self.info_open = false;
+            self.chat_info = None;
+            self.info_scroll = 0;
+        }
         self.gallery_open = true;
         self.gallery_scroll = 0;
         if let Some(chat_jid) = self.active_chat.clone() {
@@ -831,6 +955,136 @@ impl AppState {
         }
         self.sync_child_controls();
         self.invalidate();
+    }
+
+    fn toggle_chat_info(&mut self) {
+        if self.active_chat.is_none() || self.show_pairing_screen() {
+            return;
+        }
+        if self.info_open {
+            self.close_chat_info();
+            return;
+        }
+        if self.gallery_open {
+            self.gallery_open = false;
+            self.gallery_items.clear();
+            self.gallery_items.shrink_to_fit();
+            self.gallery_scroll = 0;
+        }
+        self.info_open = true;
+        self.info_scroll = 0;
+        self.chat_info = None;
+        if let Some(chat_jid) = self.active_chat.clone() {
+            self.backend.send(BackendCmd::LoadChatInfo { chat_jid });
+        }
+        self.sync_child_controls();
+        self.invalidate();
+    }
+
+    fn close_chat_info(&mut self) {
+        if !self.info_open {
+            return;
+        }
+        self.info_open = false;
+        self.info_scroll = 0;
+        self.chat_info = None;
+        self.sync_child_controls();
+        self.invalidate();
+    }
+
+    fn open_lightbox(&mut self, path: PathBuf) {
+        self.picker_open = false;
+        self.picker_reaction_target = None;
+        self.lightbox_path = Some(path);
+        self.lightbox_zoom = 100;
+        self.lightbox_pan = (0, 0);
+        self.lightbox_drag = None;
+        self.sync_child_controls();
+        unsafe { SetFocus(self.hwnd) };
+        self.invalidate();
+    }
+
+    fn close_lightbox(&mut self) {
+        if self.lightbox_path.is_none() {
+            return;
+        }
+        self.lightbox_path = None;
+        self.lightbox_zoom = 100;
+        self.lightbox_pan = (0, 0);
+        self.lightbox_drag = None;
+        self.d2d.clear_lightbox_cache();
+        self.sync_child_controls();
+        if self.active_chat.is_some() {
+            unsafe { SetFocus(self.composer_edit) };
+        }
+        self.invalidate();
+    }
+
+    fn start_voice_playback(&mut self, chat_jid: String, msg_id: String, path: PathBuf) {
+        let hwnd_raw = self.hwnd as usize;
+        let on_update = Arc::new(move || unsafe {
+            let _ = PostMessageW(hwnd_raw as HWND, WM_APP_VOICE_UPDATE, 0, 0);
+        });
+        let err_slot = Arc::clone(&self.voice_error);
+        let on_error = Arc::new(move |msg: String| {
+            if let Ok(mut g) = err_slot.lock() {
+                *g = Some(msg);
+            }
+            unsafe {
+                let _ = PostMessageW(hwnd_raw as HWND, WM_APP_VOICE_UPDATE, 1, 0);
+            }
+        });
+        self.voice.play(chat_jid, msg_id, path, on_update, on_error);
+        self.invalidate();
+    }
+
+    fn insert_text_at_composer_caret(&mut self, text: &str) {
+        let mut wide = read_edit_utf16(self.composer_edit);
+        let mut sel_start: u32 = 0;
+        let mut sel_end: u32 = 0;
+        unsafe {
+            SendMessageW(
+                self.composer_edit,
+                EM_GETSEL,
+                (&mut sel_start as *mut u32) as WPARAM,
+                (&mut sel_end as *mut u32) as LPARAM,
+            );
+        }
+        let s_idx = (sel_start as usize).min(wide.len());
+        let e_idx = (sel_end as usize).min(wide.len()).max(s_idx);
+        let ins: Vec<u16> = text.encode_utf16().collect();
+        let new_caret = s_idx + ins.len();
+        wide.splice(s_idx..e_idx, ins);
+        let updated = String::from_utf16_lossy(&wide);
+        self.set_composer_text_silently(&updated);
+        unsafe {
+            SendMessageW(
+                self.composer_edit,
+                EM_SETSEL,
+                new_caret as WPARAM,
+                new_caret as LPARAM,
+            );
+            SetFocus(self.composer_edit);
+        }
+    }
+
+    /// Lazily queues avatar fetches for up to 16 visible chats lacking a cached local avatar.
+    fn queue_visible_avatars(&mut self) {
+        let mut queued = 0usize;
+        for chat in &self.chats {
+            if chat.avatar_path.as_deref().is_some_and(|p| p.is_file()) {
+                continue;
+            }
+            if self.requested_avatars.insert(chat.jid.clone()) {
+                self.backend.send(BackendCmd::FetchAvatar {
+                    chat_jid: chat.jid.clone(),
+                });
+                queued += 1;
+                if queued >= 16 {
+                    break;
+                }
+            }
+        }
     }
 
     fn close_gallery(&mut self) {
@@ -1136,7 +1390,9 @@ impl AppState {
         }
         // Release GPU/WIC bitmaps and trim Windows working set so background Tray RAM drops to ~3-6 MB.
         self.d2d.clear_thumb_cache();
+        self.d2d.clear_avatar_cache();
         self.d2d.clear_wallpaper_cache();
+        self.d2d.clear_lightbox_cache();
         dialogs::trim_working_set();
     }
 
@@ -1220,8 +1476,12 @@ impl AppState {
                     self.chat_filter = filter;
                     self.chat_scroll = 0;
                     self.search_hits = None;
-                    let query = read_edit_text(self.search_edit);
-                    self.backend.send(BackendCmd::LoadChats { query, filter });
+                    if filter == ChatFilter::Starred {
+                        self.backend.send(BackendCmd::LoadStarredMessages);
+                    } else {
+                        let query = read_edit_text(self.search_edit);
+                        self.backend.send(BackendCmd::LoadChats { query, filter });
+                    }
                     self.invalidate();
                 }
             }
@@ -1233,6 +1493,18 @@ impl AppState {
                     .cloned()
                 {
                     self.search_hits = None;
+                    self.pending_jump_msg_id = Some(hit.id);
+                    self.open_chat(hit.chat_jid);
+                }
+            }
+            UiAction::SelectStarredHit(idx) => {
+                if let Some(hit) = self
+                    .starred_hits
+                    .as_ref()
+                    .and_then(|list| list.get(idx))
+                    .cloned()
+                {
+                    self.pending_jump_msg_id = Some(hit.id);
                     self.open_chat(hit.chat_jid);
                 }
             }
@@ -1355,7 +1627,11 @@ impl AppState {
                     } else if let Some(path) = item.local_path
                         && path.is_file()
                     {
-                        dialogs::open_attachment_safely(self.hwnd, &path);
+                        if item.kind == MessageKind::Image {
+                            self.open_lightbox(path);
+                        } else {
+                            dialogs::open_attachment_safely(self.hwnd, &path);
+                        }
                     } else if let Some(chat_jid) = self.active_chat.clone() {
                         self.backend.send(BackendCmd::DownloadMedia {
                             chat_jid,
@@ -1398,6 +1674,268 @@ impl AppState {
             UiAction::ClickOpenSelfChat => {
                 self.backend.send(BackendCmd::OpenSelfChat);
             }
+            // v0.6.0 interactions
+            UiAction::ClickVoicePlay(idx) => {
+                if let Some(msg) = self.messages.get(idx).cloned() {
+                    if self.voice.is_playing(&msg.chat_jid, &msg.id) {
+                        self.voice.stop();
+                        self.invalidate();
+                    } else if let Some(path) = msg
+                        .media
+                        .as_ref()
+                        .and_then(|m| m.local_path.as_ref())
+                        .filter(|p| p.is_file())
+                        .cloned()
+                    {
+                        self.start_voice_playback(msg.chat_jid, msg.id, path);
+                    } else {
+                        self.notice = Some(("Mengunduh pesan suara...".into(), false));
+                        self.backend.send(BackendCmd::DownloadAndPlayAudio {
+                            chat_jid: msg.chat_jid,
+                            msg_id: msg.id,
+                        });
+                        self.invalidate();
+                    }
+                }
+            }
+            UiAction::ClickVoiceSpeed => {
+                let next = self.voice.cycle_speed();
+                let lbl = match next {
+                    15 => "1.5x",
+                    20 => "2x",
+                    _ => "1x",
+                };
+                self.notice = Some((format!("Kecepatan pesan suara: {lbl}"), false));
+                self.invalidate();
+            }
+            UiAction::ClickPollOption(msg_idx, opt_idx) => {
+                if let Some(msg) = self.messages.get(msg_idx).cloned() {
+                    self.backend.send(BackendCmd::VotePoll {
+                        chat_jid: msg.chat_jid,
+                        msg_id: msg.id,
+                        option_index: opt_idx,
+                    });
+                }
+            }
+            UiAction::ClickLocation(msg_idx) => {
+                if let Some(loc) = self
+                    .messages
+                    .get(msg_idx)
+                    .and_then(|m| m.location.as_ref())
+                {
+                    let url = format!("https://maps.google.com/?q={:.6},{:.6}", loc.lat, loc.lon);
+                    let _ = dialogs::open_url_safely(self.hwnd, &url);
+                }
+            }
+            UiAction::ClickContactStartChat(msg_idx) => {
+                if let Some(c) = self
+                    .messages
+                    .get(msg_idx)
+                    .and_then(|m| m.contact.as_ref())
+                    && !c.phone.is_empty()
+                {
+                    self.backend.send(BackendCmd::StartChatByPhone {
+                        phone: c.phone.clone(),
+                    });
+                }
+            }
+            UiAction::ClickToggleEmojiPicker => {
+                if self.picker_open && self.picker_reaction_target.is_none() {
+                    self.picker_open = false;
+                } else {
+                    self.picker_open = true;
+                    self.picker_reaction_target = None;
+                    if !self.fav_stickers_loaded {
+                        self.backend.send(BackendCmd::LoadFavStickers);
+                    }
+                }
+                self.invalidate();
+            }
+            UiAction::SelectPickerTab(tab) => {
+                self.picker_tab = tab;
+                if tab == PickerTab::Stickers && !self.fav_stickers_loaded {
+                    self.backend.send(BackendCmd::LoadFavStickers);
+                }
+                self.invalidate();
+            }
+            UiAction::PickEmoji(idx) => {
+                if let Some(&emoji) = PICKER_EMOJIS.get(idx) {
+                    if let Some((chat_jid, msg_id, sender_jid, from_me)) =
+                        self.picker_reaction_target.take()
+                    {
+                        self.picker_open = false;
+                        self.backend.send(BackendCmd::SendReaction {
+                            chat_jid,
+                            msg_id,
+                            sender_jid,
+                            from_me,
+                            emoji: emoji.to_owned(),
+                        });
+                    } else {
+                        self.insert_text_at_composer_caret(emoji);
+                    }
+                    self.invalidate();
+                }
+            }
+            UiAction::PickFavSticker(idx) => {
+                if let Some(chat_jid) = self.active_chat.clone()
+                    && let Some(stkr) = self.fav_stickers.get(idx).cloned()
+                {
+                    self.picker_open = false;
+                    self.backend.send(BackendCmd::SendFavSticker {
+                        chat_jid,
+                        path: stkr.path,
+                    });
+                    self.invalidate();
+                }
+            }
+            UiAction::ClickClosePicker => {
+                self.picker_open = false;
+                self.picker_reaction_target = None;
+                self.invalidate();
+            }
+            UiAction::ClickOpenChatInfo => self.toggle_chat_info(),
+            UiAction::ClickCloseChatInfo => self.close_chat_info(),
+            UiAction::SetChatTimer(secs) => {
+                if let Some(chat_jid) = self.active_chat.clone() {
+                    self.backend
+                        .send(BackendCmd::SetDisappearingTimer { chat_jid, secs });
+                }
+            }
+            UiAction::ClickCopyInviteLink => {
+                if let Some(chat_jid) = self.active_chat.clone() {
+                    if let Some(url) = self
+                        .chat_info
+                        .as_ref()
+                        .and_then(|i| i.invite_link.as_deref())
+                    {
+                        if dialogs::copy_to_clipboard(self.hwnd, url) {
+                            self.notice =
+                                Some((format!("Link undangan grup disalin: {url}"), false));
+                            self.invalidate();
+                        }
+                    } else {
+                        self.backend
+                            .send(BackendCmd::RequestGroupInviteLink { chat_jid });
+                    }
+                }
+            }
+            UiAction::ClickInfoPin => {
+                if let Some(chat) = self
+                    .active_chat
+                    .as_deref()
+                    .and_then(|j| self.chats.iter().find(|c| c.jid == j))
+                    .cloned()
+                {
+                    self.backend.send(BackendCmd::SetChatPin {
+                        chat_jid: chat.jid,
+                        pinned: !chat.pinned,
+                    });
+                }
+            }
+            UiAction::ClickInfoMute => {
+                if let Some(chat) = self
+                    .active_chat
+                    .as_deref()
+                    .and_then(|j| self.chats.iter().find(|c| c.jid == j))
+                    .cloned()
+                {
+                    self.backend.send(BackendCmd::SetChatMute {
+                        chat_jid: chat.jid,
+                        muted: !chat.muted,
+                    });
+                }
+            }
+            UiAction::ClickInfoArchive => {
+                if let Some(chat) = self
+                    .active_chat
+                    .as_deref()
+                    .and_then(|j| self.chats.iter().find(|c| c.jid == j))
+                    .cloned()
+                {
+                    self.backend.send(BackendCmd::SetChatArchive {
+                        chat_jid: chat.jid,
+                        archived: !chat.archived,
+                    });
+                }
+            }
+            UiAction::ClickInfoOpenGallery => {
+                self.close_chat_info();
+                self.toggle_gallery();
+            }
+            UiAction::ClickForwardTarget(idx) => {
+                if let Some(chat) = self.chats.get(idx).cloned()
+                    && let Some((from_chat_jid, msg_id, _)) = self.forward_target.take()
+                {
+                    self.sync_child_controls();
+                    self.backend.send(BackendCmd::ForwardMessage {
+                        from_chat_jid,
+                        msg_id,
+                        to_chat_jid: chat.jid,
+                    });
+                    self.invalidate();
+                }
+            }
+            UiAction::ClickCloseForwardModal => {
+                if self.forward_target.is_some() {
+                    self.forward_target = None;
+                    self.forward_scroll = 0;
+                    self.sync_child_controls();
+                    self.invalidate();
+                }
+            }
+            UiAction::ClickLightboxZoomIn => {
+                self.lightbox_zoom = (self.lightbox_zoom + 25).min(300);
+                self.invalidate();
+            }
+            UiAction::ClickLightboxZoomOut => {
+                self.lightbox_zoom = self.lightbox_zoom.saturating_sub(25).max(50);
+                if self.lightbox_zoom <= 100 {
+                    self.lightbox_pan = (0, 0);
+                }
+                self.invalidate();
+            }
+            UiAction::ClickLightboxZoomReset => {
+                self.lightbox_zoom = 100;
+                self.lightbox_pan = (0, 0);
+                self.invalidate();
+            }
+            UiAction::ClickLightboxCopy => {
+                if let Some(path) = self.lightbox_path.clone() {
+                    match dialogs::copy_image_to_clipboard(self.hwnd, &path) {
+                        Ok(()) => {
+                            self.notice = Some(("Gambar disalin ke clipboard (CF_DIB).".into(), false));
+                        }
+                        Err(err) => {
+                            self.notice = Some((err, true));
+                        }
+                    }
+                    self.invalidate();
+                }
+            }
+            UiAction::ClickLightboxSave => {
+                if let Some(path) = self.lightbox_path.clone() {
+                    match dialogs::save_file_as(self.hwnd, &path) {
+                        Ok(Some(dst)) => {
+                            self.notice = Some((
+                                format!("Gambar disimpan ke {}", dst.display()),
+                                false,
+                            ));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            self.notice = Some((err, true));
+                        }
+                    }
+                    self.invalidate();
+                }
+            }
+            UiAction::ClickLightboxOpenExternal => {
+                if let Some(path) = self.lightbox_path.clone() {
+                    dialogs::open_attachment_safely(self.hwnd, &path);
+                }
+            }
+            UiAction::ClickCloseLightbox => self.close_lightbox(),
         }
     }
 
@@ -1479,7 +2017,11 @@ impl AppState {
             if let Some(path) = &media.local_path
                 && path.is_file()
             {
-                dialogs::open_attachment_safely(self.hwnd, path);
+                if msg.kind == MessageKind::Image && !force_open {
+                    self.open_lightbox(path.clone());
+                } else {
+                    dialogs::open_attachment_safely(self.hwnd, path);
+                }
                 return;
             }
             self.backend.send(BackendCmd::DownloadMedia {
@@ -1503,6 +2045,16 @@ impl AppState {
             }
             if !msg.deleted {
                 append_menu_item(menu, MENU_REPLY, "Balas pesan");
+                append_menu_item(menu, MENU_FORWARD, "Teruskan pesan...");
+                append_menu_item(
+                    menu,
+                    MENU_STAR,
+                    if msg.starred {
+                        "Hapus bintang ☆"
+                    } else {
+                        "Bintangi pesan ⭐"
+                    },
+                );
                 append_menu_item(menu, MENU_COPY, "Salin teks");
                 if msg.media.is_some() && !msg.view_once {
                     let lbl = if msg
@@ -1511,11 +2063,24 @@ impl AppState {
                         .and_then(|m| m.local_path.as_ref())
                         .is_some()
                     {
-                        "Buka lampiran"
+                        if msg.kind == MessageKind::Image {
+                            "Buka di Aplikasi Foto"
+                        } else {
+                            "Buka lampiran"
+                        }
                     } else {
                         "Unduh lampiran"
                     };
                     append_menu_item(menu, MENU_MEDIA, lbl);
+                }
+                if msg.kind == MessageKind::Sticker
+                    && msg
+                        .media
+                        .as_ref()
+                        .and_then(|m| m.local_path.as_deref())
+                        .is_some_and(|p| p.is_file())
+                {
+                    append_menu_item(menu, MENU_SAVE_STICKER, "Simpan ke Stiker Favorit ★");
                 }
                 if msg.from_me && msg.kind == MessageKind::Text {
                     append_menu_item(menu, MENU_EDIT, "Edit pesan");
@@ -1525,6 +2090,7 @@ impl AppState {
                 append_menu_item(menu, MENU_REACT_HEART, "Reaksi ❤️");
                 append_menu_item(menu, MENU_REACT_LAUGH, "Reaksi 😂");
                 append_menu_item(menu, MENU_REACT_PRAY, "Reaksi 🙏");
+                append_menu_item(menu, MENU_REACT_OTHER, "Reaksi lainnya... ☺");
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             }
             append_menu_item(menu, MENU_DELETE_ME, "Hapus untuk saya");
@@ -1619,6 +2185,44 @@ impl AppState {
                     });
                 }
             }
+            MENU_STAR => {
+                self.backend.send(BackendCmd::ToggleStar {
+                    chat_jid: msg.chat_jid,
+                    msg_id: msg.id,
+                    sender_jid: msg.sender_jid,
+                    from_me: msg.from_me,
+                    starred: !msg.starred,
+                });
+            }
+            MENU_FORWARD => {
+                let preview = if !msg.body.is_empty() {
+                    msg.body.chars().take(72).collect()
+                } else {
+                    format!("[{}]", msg.kind.label())
+                };
+                self.forward_target = Some((msg.chat_jid, msg.id, preview));
+                self.forward_scroll = 0;
+                self.picker_open = false;
+                self.sync_child_controls();
+                unsafe { SetFocus(self.hwnd) };
+                self.invalidate();
+            }
+            MENU_SAVE_STICKER => {
+                if let Some(path) = msg
+                    .media
+                    .as_ref()
+                    .and_then(|m| m.local_path.clone())
+                {
+                    self.backend.send(BackendCmd::SaveFavSticker { path });
+                }
+            }
+            MENU_REACT_OTHER => {
+                self.picker_open = true;
+                self.picker_tab = PickerTab::Emoji;
+                self.picker_reaction_target =
+                    Some((msg.chat_jid, msg.id, msg.sender_jid, msg.from_me));
+                self.invalidate();
+            }
             MENU_REACT_THUMBS | MENU_REACT_HEART | MENU_REACT_LAUGH | MENU_REACT_PRAY => {
                 let emoji = match choice {
                     MENU_REACT_THUMBS => "👍",
@@ -1635,6 +2239,35 @@ impl AppState {
                 });
             }
             _ => {}
+        }
+    }
+
+    fn show_fav_sticker_context_menu(&mut self, idx: usize) {
+        let Some(stkr) = self.fav_stickers.get(idx).cloned() else {
+            return;
+        };
+        let choice = unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
+            append_menu_item(menu, MENU_REMOVE_FAV_STICKER, "Hapus dari Stiker Favorit");
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                std::ptr::null(),
+            );
+            DestroyMenu(menu);
+            cmd as u32
+        };
+        if choice == MENU_REMOVE_FAV_STICKER {
+            self.backend.send(BackendCmd::RemoveFavSticker { id: stkr.id });
         }
     }
 
@@ -2248,6 +2881,9 @@ unsafe extern "system" fn wnd_proc(
             gallery_tab: GalleryTab::Media,
             gallery_items: Vec::new(),
             gallery_scroll: 0,
+            info_open: false,
+            chat_info: None,
+            info_scroll: 0,
             group_members: Vec::new(),
             mention_candidates: Vec::new(),
             mention_selected: 0,
@@ -2259,6 +2895,8 @@ unsafe extern "system" fn wnd_proc(
             has_more_messages: false,
             loading_older: false,
             search_hits: None,
+            starred_hits: None,
+            pending_jump_msg_id: None,
             drafts: HashMap::new(),
             reply_to: None,
             edit_target: None,
@@ -2275,6 +2913,20 @@ unsafe extern "system" fn wnd_proc(
             layout: FrameLayout::default(),
             suppress_search_event: false,
             suppress_composer_event: false,
+            voice: VoicePlayer::default(),
+            voice_error: Arc::new(Mutex::new(None)),
+            picker_open: false,
+            picker_tab: PickerTab::Emoji,
+            picker_reaction_target: None,
+            fav_stickers: Vec::new(),
+            fav_stickers_loaded: false,
+            forward_target: None,
+            forward_scroll: 0,
+            lightbox_path: None,
+            lightbox_zoom: 100,
+            lightbox_pan: (0, 0),
+            lightbox_drag: None,
+            requested_avatars: HashSet::new(),
         });
         state.sync_child_controls();
         let ptr = Box::into_raw(state);
@@ -2359,13 +3011,23 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_APP_HOTKEY_ESCAPE => {
-            if !state.mention_candidates.is_empty() {
+            if state.lightbox_path.is_some() {
+                state.close_lightbox();
+            } else if state.forward_target.is_some() {
+                state.handle_action(UiAction::ClickCloseForwardModal);
+            } else if state.picker_open {
+                state.picker_open = false;
+                state.picker_reaction_target = None;
+                state.invalidate();
+            } else if !state.mention_candidates.is_empty() {
                 state.mention_candidates.clear();
                 state.mention_token_range = None;
                 state.mention_selected = 0;
                 state.invalidate();
             } else if state.inchat_search_open {
                 state.toggle_inchat_search();
+            } else if state.info_open {
+                state.close_chat_info();
             } else if state.gallery_open {
                 state.close_gallery();
             } else if state.new_chat_open {
@@ -2385,6 +3047,16 @@ unsafe extern "system" fn wnd_proc(
             {
                 state.handle_action(UiAction::ClearSearchHits);
             }
+            0
+        }
+        WM_APP_VOICE_UPDATE => {
+            if wparam == 1
+                && let Ok(mut slot) = state.voice_error.lock()
+                && let Some(err) = slot.take()
+            {
+                state.notice = Some((err, true));
+            }
+            state.invalidate();
             0
         }
         WM_APP_MENTION_UP => {
@@ -2509,6 +3181,10 @@ unsafe extern "system" fn wnd_proc(
             let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
             let alt = unsafe { GetKeyState(VK_MENU as i32) < 0 };
             let vk = wparam as u16;
+            if ctrl && vk == b'C' as u16 && state.lightbox_path.is_some() {
+                state.handle_action(UiAction::ClickLightboxCopy);
+                return 0;
+            }
             if ctrl && vk == b'K' as u16 {
                 unsafe { PostMessageW(hwnd, WM_APP_HOTKEY_SEARCH, 0, 0) };
                 return 0;
@@ -2568,6 +3244,13 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEMOVE => {
             let (x, y) = unpack_point(lparam);
+            if let Some((sx, sy, ox, oy)) = state.lightbox_drag
+                && state.lightbox_path.is_some()
+            {
+                state.lightbox_pan = (ox + (x - sx), oy + (y - sy));
+                state.invalidate();
+                return 0;
+            }
             state.hover_hand = state.layout.links.iter().any(|l| pt_in_rect(x, y, l.rect))
                 || state.layout.hits.iter().any(|h| {
                     pt_in_rect(x, y, h.rect)
@@ -2581,6 +3264,7 @@ unsafe extern "system" fn wnd_proc(
                                 | UiAction::ClickCancelEdit
                                 | UiAction::ClickCancelReply
                                 | UiAction::SelectFilter(_)
+                                | UiAction::SelectStarredHit(_)
                                 | UiAction::SelectGalleryTab(_)
                                 | UiAction::ActivateGalleryItem(_)
                                 | UiAction::JumpToGalleryMsg(_)
@@ -2588,6 +3272,33 @@ unsafe extern "system" fn wnd_proc(
                                 | UiAction::ClickSettingsMenu
                                 | UiAction::ClickToggleGallery
                                 | UiAction::ClickCloseGallery
+                                | UiAction::ClickVoicePlay(_)
+                                | UiAction::ClickVoiceSpeed
+                                | UiAction::ClickPollOption(_, _)
+                                | UiAction::ClickLocation(_)
+                                | UiAction::ClickContactStartChat(_)
+                                | UiAction::ClickToggleEmojiPicker
+                                | UiAction::SelectPickerTab(_)
+                                | UiAction::PickEmoji(_)
+                                | UiAction::PickFavSticker(_)
+                                | UiAction::ClickClosePicker
+                                | UiAction::ClickOpenChatInfo
+                                | UiAction::ClickCloseChatInfo
+                                | UiAction::SetChatTimer(_)
+                                | UiAction::ClickCopyInviteLink
+                                | UiAction::ClickInfoPin
+                                | UiAction::ClickInfoMute
+                                | UiAction::ClickInfoArchive
+                                | UiAction::ClickInfoOpenGallery
+                                | UiAction::ClickForwardTarget(_)
+                                | UiAction::ClickCloseForwardModal
+                                | UiAction::ClickLightboxZoomIn
+                                | UiAction::ClickLightboxZoomOut
+                                | UiAction::ClickLightboxZoomReset
+                                | UiAction::ClickLightboxCopy
+                                | UiAction::ClickLightboxSave
+                                | UiAction::ClickLightboxOpenExternal
+                                | UiAction::ClickCloseLightbox
                         )
                 });
             let new_hover = if !state.show_pairing_screen()
@@ -2641,7 +3352,19 @@ unsafe extern "system" fn wnd_proc(
                 .copied()
             {
                 state.handle_action(hit.action);
+            } else if state.lightbox_path.is_some()
+                && pt_in_rect(x, y, state.layout.lightbox_viewport)
+            {
+                state.lightbox_drag = Some((x, y, state.lightbox_pan.0, state.lightbox_pan.1));
+            } else if state.picker_open && !pt_in_rect(x, y, state.layout.picker_rect) {
+                state.picker_open = false;
+                state.picker_reaction_target = None;
+                state.invalidate();
             }
+            0
+        }
+        WM_LBUTTONUP => {
+            state.lightbox_drag = None;
             0
         }
         WM_LBUTTONDBLCLK => {
@@ -2673,7 +3396,16 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_RBUTTONUP => {
             let (x, y) = unpack_point(lparam);
-            if let Some(b) = state
+            if let Some(fh) = state
+                .layout
+                .fav_sticker_hits
+                .iter()
+                .rev()
+                .find(|f| pt_in_rect(x, y, f.rect))
+                .copied()
+            {
+                state.show_fav_sticker_context_menu(fh.idx);
+            } else if let Some(b) = state
                 .layout
                 .bubbles
                 .iter()
@@ -2710,7 +3442,22 @@ unsafe extern "system" fn wnd_proc(
             unsafe {
                 ScreenToClient(hwnd, &mut pt);
             }
-            if pt_in_rect(pt.x, pt.y, state.layout.chat_list_rect) {
+            if state.lightbox_path.is_some() {
+                if delta > 0 {
+                    state.lightbox_zoom = (state.lightbox_zoom + 25).min(300);
+                } else {
+                    state.lightbox_zoom = state.lightbox_zoom.saturating_sub(25).max(50);
+                    if state.lightbox_zoom <= 100 {
+                        state.lightbox_pan = (0, 0);
+                    }
+                }
+                state.invalidate();
+            } else if state.forward_target.is_some() {
+                let change = if delta > 0 { -step } else { step };
+                state.forward_scroll =
+                    (state.forward_scroll + change).clamp(0, state.layout.max_forward_scroll);
+                state.invalidate();
+            } else if pt_in_rect(pt.x, pt.y, state.layout.chat_list_rect) {
                 let change = if delta > 0 { -step } else { step };
                 state.chat_scroll =
                     (state.chat_scroll + change).clamp(0, state.layout.max_chat_scroll);
@@ -2719,6 +3466,11 @@ unsafe extern "system" fn wnd_proc(
                 let change = if delta > 0 { -step } else { step };
                 state.gallery_scroll =
                     (state.gallery_scroll + change).clamp(0, state.layout.max_gallery_scroll);
+                state.invalidate();
+            } else if state.info_open && pt_in_rect(pt.x, pt.y, state.layout.info_rect) {
+                let change = if delta > 0 { -step } else { step };
+                state.info_scroll =
+                    (state.info_scroll + change).clamp(0, state.layout.max_info_scroll);
                 state.invalidate();
             } else if pt_in_rect(pt.x, pt.y, state.layout.msg_view_rect) {
                 let change = if delta > 0 { step } else { -step };
@@ -2752,6 +3504,12 @@ unsafe extern "system" fn wnd_proc(
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let voice_state = state.voice.state();
+            let forward_preview = state
+                .forward_target
+                .as_ref()
+                .map(|(_, _, p)| p.as_str())
+                .unwrap_or("");
             let paint_state = PaintState {
                 width: state.width,
                 height: state.height,
@@ -2772,6 +3530,9 @@ unsafe extern "system" fn wnd_proc(
                 gallery_tab: state.gallery_tab,
                 gallery_items: &state.gallery_items,
                 gallery_scroll: state.gallery_scroll,
+                info_open: state.info_open,
+                chat_info: state.chat_info.as_ref(),
+                info_scroll: state.info_scroll,
                 mention_candidates: &state.mention_candidates,
                 mention_selected: state.mention_selected,
                 chats: &state.chats,
@@ -2779,6 +3540,7 @@ unsafe extern "system" fn wnd_proc(
                 messages: &state.messages,
                 has_more_messages: state.has_more_messages,
                 search_hits: state.search_hits.as_deref(),
+                starred_hits: state.starred_hits.as_deref(),
                 drafts: &state.drafts,
                 reply_to: state.reply_to.as_ref(),
                 edit_target: state.edit_target.as_ref(),
@@ -2788,6 +3550,18 @@ unsafe extern "system" fn wnd_proc(
                 chat_scroll: state.chat_scroll,
                 msg_scroll: state.msg_scroll,
                 hover_chat: state.hover_chat,
+                voice_state: voice_state.as_ref(),
+                voice_speed_x10: state.voice.speed_x10(),
+                picker_open: state.picker_open,
+                picker_tab: state.picker_tab,
+                picker_for_reaction: state.picker_reaction_target.is_some(),
+                fav_stickers: &state.fav_stickers,
+                forward_open: state.forward_target.is_some(),
+                forward_preview,
+                forward_scroll: state.forward_scroll,
+                lightbox_path: state.lightbox_path.as_deref(),
+                lightbox_zoom: state.lightbox_zoom,
+                lightbox_pan: state.lightbox_pan,
             };
             paint_window(hdc, &mut state.d2d, &paint_state, &mut state.layout);
             unsafe { EndPaint(hwnd, &ps) };
@@ -2798,6 +3572,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
+            state.voice.stop();
             if state.typing_timer_active {
                 unsafe {
                     KillTimer(hwnd, ID_TIMER_TYPING);
@@ -2981,6 +3756,7 @@ unsafe fn maybe_forward_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> boo
     if pt_in_rect(pt.x, pt.y, state.layout.chat_list_rect)
         || pt_in_rect(pt.x, pt.y, state.layout.msg_view_rect)
         || (state.gallery_open && pt_in_rect(pt.x, pt.y, state.layout.gallery_rect))
+        || (state.info_open && pt_in_rect(pt.x, pt.y, state.layout.info_rect))
     {
         unsafe { SendMessageW(parent, WM_MOUSEWHEEL, wparam, lparam) };
         return true;

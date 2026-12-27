@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::Foundation::{GlobalFree, HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     GetDIBits, GetObjectW, HBITMAP,
@@ -16,8 +16,9 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW, GetOpenFileNameW, OFN_ALLOWMULTISELECT,
-    OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW, GetOpenFileNameW, GetSaveFileNameW,
+    OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Shell::{
     DragFinish, DragQueryFileW, DragQueryPoint, HDROP, ShellExecuteW,
@@ -368,6 +369,109 @@ pub fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
         CloseClipboard();
         true
     }
+}
+
+/// Copies an image file (JPG/PNG/WebP/BMP) onto the Windows clipboard as a standard `CF_DIB`
+/// so users can paste directly from WhatsLite's Lightbox into any Windows app.
+pub fn copy_image_to_clipboard(hwnd: HWND, path: &Path) -> Result<(), String> {
+    let decoded = wic::decode_thumbnail(path, 4096, 4096)
+        .ok_or_else(|| "Gagal membaca gambar untuk disalin.".to_owned())?;
+    let w = decoded.width;
+    let h = decoded.height;
+    let header_sz = size_of::<BITMAPINFOHEADER>();
+    let pixels_sz = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "Ukuran gambar terlalu besar untuk clipboard.".to_owned())?;
+    let total = header_sz + pixels_sz;
+
+    // SAFETY: standard Win32 CF_DIB clipboard ownership transfer; frees handle on failure.
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return Err("Clipboard sedang sibuk.".into());
+        }
+        EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, total);
+        if hmem.is_null() {
+            CloseClipboard();
+            return Err("Gagal mengalokasi memori clipboard.".into());
+        }
+        let ptr = GlobalLock(hmem).cast::<u8>();
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return Err("Gagal mengunci memori clipboard.".into());
+        }
+        let mut hdr: BITMAPINFOHEADER = std::mem::zeroed();
+        hdr.biSize = header_sz as u32;
+        hdr.biWidth = w as i32;
+        hdr.biHeight = h as i32; // bottom-up DIB for maximum app compatibility
+        hdr.biPlanes = 1;
+        hdr.biBitCount = 32;
+        hdr.biCompression = BI_RGB;
+        hdr.biSizeImage = pixels_sz as u32;
+        std::ptr::copy_nonoverlapping((&hdr as *const BITMAPINFOHEADER).cast::<u8>(), ptr, header_sz);
+
+        let dst_pixels = std::slice::from_raw_parts_mut(ptr.add(header_sz), pixels_sz);
+        let row_bytes = (w as usize) * 4;
+        for y in 0..h as usize {
+            let src_row = &decoded.pixels[y * row_bytes..(y + 1) * row_bytes];
+            let dst_y = (h as usize) - 1 - y;
+            let dst_row = &mut dst_pixels[dst_y * row_bytes..(dst_y + 1) * row_bytes];
+            for (spx, dpx) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                // Composite premultiplied BGRA onto white so opaque DIB viewers show crisp colors.
+                let inv_a = 255u16 - spx[3] as u16;
+                dpx[0] = (spx[0] as u16 + inv_a).min(255) as u8;
+                dpx[1] = (spx[1] as u16 + inv_a).min(255) as u8;
+                dpx[2] = (spx[2] as u16 + inv_a).min(255) as u8;
+                dpx[3] = 255;
+            }
+        }
+        GlobalUnlock(hmem);
+        if SetClipboardData(CF_DIB, hmem).is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return Err("Gagal menulis gambar ke clipboard.".into());
+        }
+        CloseClipboard();
+    }
+    Ok(())
+}
+
+/// Opens the native Windows Save As dialog and copies `src` to the chosen destination path.
+pub fn save_file_as(hwnd: HWND, src: &Path) -> Result<Option<PathBuf>, String> {
+    if !src.is_file() {
+        return Err("File sumber tidak ditemukan.".into());
+    }
+    let mut file_buf = vec![0u16; 4096];
+    if let Some(name) = src.file_name().and_then(|s| s.to_str()) {
+        for (slot, ch) in file_buf.iter_mut().zip(name.encode_utf16()) {
+            *slot = ch;
+        }
+    }
+    let filter: Vec<u16> =
+        "Gambar (*.png;*.jpg;*.webp)\0*.png;*.jpg;*.jpeg;*.webp\0Semua File (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let title = to_wide("Simpan Gambar Sebagai...");
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
+        return Ok(None);
+    }
+    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+    if len == 0 {
+        return Ok(None);
+    }
+    let dst = PathBuf::from(String::from_utf16_lossy(&file_buf[..len]));
+    std::fs::copy(src, &dst).map_err(|e| format!("Gagal menyimpan file: {e}"))?;
+    Ok(Some(dst))
 }
 
 /// Opens a downloaded attachment only if its extension is in `safety::can_open_attachment`;

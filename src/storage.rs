@@ -7,9 +7,10 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{
-    AppearanceConfig, ChatFilter, ChatMessage, ChatSummary, GalleryItem, GalleryTab, GroupMember,
-    MediaMeta, MessageKind, MessageStatus, Quote, ThemeMode, WallpaperKind, format_bytes,
-    jid_user_tag, short_jid,
+    AppearanceConfig, ChatFilter, ChatMessage, ChatSummary, ContactCardData, FavSticker,
+    GalleryItem, GalleryTab, GroupMember, LocationData, MediaMeta, MessageKind, MessageStatus,
+    PollData, PollOptionData, Quote, ThemeMode, WallpaperKind, format_bytes, jid_user_tag,
+    short_jid,
 };
 use crate::richtext::{SpanKind, parse_whatsapp_text};
 
@@ -69,7 +70,9 @@ impl Archive {
                  archived        INTEGER NOT NULL DEFAULT 0,
                  muted           INTEGER NOT NULL DEFAULT 0,
                  ephemeral_secs  INTEGER NOT NULL DEFAULT 0,
-                 unread_mentions INTEGER NOT NULL DEFAULT 0
+                 unread_mentions INTEGER NOT NULL DEFAULT 0,
+                 avatar_path     TEXT,
+                 description     TEXT NOT NULL DEFAULT ''
              );
              CREATE INDEX IF NOT EXISTS idx_chats_order ON chats(last_ts DESC);
 
@@ -96,6 +99,9 @@ impl Archive {
                  deleted      INTEGER NOT NULL DEFAULT 0,
                  view_once    INTEGER NOT NULL DEFAULT 0,
                  mentions_me  INTEGER NOT NULL DEFAULT 0,
+                 starred      INTEGER NOT NULL DEFAULT 0,
+                 forwarded    INTEGER NOT NULL DEFAULT 0,
+                 extra_data   TEXT,
                  PRIMARY KEY (chat_jid, id)
              );
              CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_jid, ts DESC);
@@ -103,7 +109,34 @@ impl Archive {
              CREATE TABLE IF NOT EXISTS group_members (
                  chat_jid   TEXT NOT NULL,
                  member_jid TEXT NOT NULL,
+                 is_admin   INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (chat_jid, member_jid)
+             );
+
+             CREATE TABLE IF NOT EXISTS fav_stickers (
+                 id         TEXT PRIMARY KEY,
+                 path       TEXT NOT NULL,
+                 created_ts INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS polls (
+                 chat_jid     TEXT NOT NULL,
+                 msg_id       TEXT NOT NULL,
+                 creator_jid  TEXT NOT NULL,
+                 secret       BLOB,
+                 question     TEXT NOT NULL,
+                 selectable   INTEGER NOT NULL DEFAULT 1,
+                 options_text TEXT NOT NULL,
+                 PRIMARY KEY (chat_jid, msg_id)
+             );
+
+             CREATE TABLE IF NOT EXISTS poll_votes (
+                 chat_jid     TEXT NOT NULL,
+                 msg_id       TEXT NOT NULL,
+                 voter_jid    TEXT NOT NULL,
+                 choices_text TEXT NOT NULL,
+                 ts           INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (chat_jid, msg_id, voter_jid)
              );
 
              CREATE TABLE IF NOT EXISTS media_raw (
@@ -171,8 +204,23 @@ impl Archive {
                 [],
             )?;
         }
+        if !msg_cols.iter().any(|c| c == "starred") {
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN starred INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !msg_cols.iter().any(|c| c == "forwarded") {
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !msg_cols.iter().any(|c| c == "extra_data") {
+            conn.execute("ALTER TABLE messages ADD COLUMN extra_data TEXT", [])?;
+        }
 
-        // Migrate older archives for chat pin, archive, mute, ephemeral timer, and mention badge flags.
+        // Migrate older archives for chat pin, archive, mute, ephemeral timer, mention badge, avatar, and description.
         let mut chat_cols = Vec::new();
         {
             let mut stmt = conn.prepare("PRAGMA table_info(chats)")?;
@@ -207,6 +255,29 @@ impl Archive {
         if !chat_cols.iter().any(|c| c == "unread_mentions") {
             conn.execute(
                 "ALTER TABLE chats ADD COLUMN unread_mentions INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !chat_cols.iter().any(|c| c == "avatar_path") {
+            conn.execute("ALTER TABLE chats ADD COLUMN avatar_path TEXT", [])?;
+        }
+        if !chat_cols.iter().any(|c| c == "description") {
+            conn.execute(
+                "ALTER TABLE chats ADD COLUMN description TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+
+        let mut gm_cols = Vec::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(group_members)")?;
+            for row in stmt.query_map([], |r| r.get::<_, String>(1))? {
+                gm_cols.push(row?);
+            }
+        }
+        if !gm_cols.iter().any(|c| c == "is_admin") {
+            conn.execute(
+                "ALTER TABLE group_members ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -262,7 +333,7 @@ impl Archive {
         if let Some(lid_chat) = self
             .conn
             .query_row(
-                "SELECT jid, name, is_group, last_ts, last_preview, unread, pinned, archived, muted, ephemeral_secs, unread_mentions FROM chats WHERE jid = ?1",
+                "SELECT jid, name, is_group, last_ts, last_preview, unread, pinned, archived, muted, ephemeral_secs, unread_mentions, avatar_path FROM chats WHERE jid = ?1",
                 params![lid],
                 row_to_chat,
             )
@@ -518,15 +589,25 @@ impl Archive {
     }
 
     pub fn upsert_group_members(&self, chat_jid: &str, member_jids: &[String]) -> Result<()> {
-        if !chat_jid.ends_with("@g.us") || member_jids.is_empty() {
+        let pairs: Vec<(String, bool)> = member_jids.iter().map(|j| (j.clone(), false)).collect();
+        self.upsert_group_members_with_roles(chat_jid, &pairs)
+    }
+
+    pub fn upsert_group_members_with_roles(
+        &self,
+        chat_jid: &str,
+        members: &[(String, bool)],
+    ) -> Result<()> {
+        if !chat_jid.ends_with("@g.us") || members.is_empty() {
             return Ok(());
         }
         let mut stmt = self.conn.prepare(
-            "INSERT OR IGNORE INTO group_members(chat_jid, member_jid) VALUES (?1, ?2)",
+            "INSERT INTO group_members(chat_jid, member_jid, is_admin) VALUES (?1, ?2, ?3)
+             ON CONFLICT(chat_jid, member_jid) DO UPDATE SET is_admin = MAX(group_members.is_admin, excluded.is_admin)",
         )?;
-        for jid in member_jids {
+        for (jid, is_admin) in members {
             if !jid.is_empty() && jid != chat_jid {
-                stmt.execute(params![chat_jid, jid])?;
+                stmt.execute(params![chat_jid, jid, i32::from(*is_admin)])?;
             }
         }
         Ok(())
@@ -550,25 +631,31 @@ impl Archive {
                         NULLIF(c_res.push_name, ''),
                         NULLIF(c_raw.push_name, ''),
                         ''
-                    ) AS resolved_name
+                    ) AS resolved_name,
+                    MAX(gm.is_admin) AS admin_flag
              FROM (
-                 SELECT member_jid FROM group_members WHERE chat_jid = ?1
-                 UNION
-                 SELECT sender_jid AS member_jid FROM messages
+                 SELECT member_jid, is_admin FROM group_members WHERE chat_jid = ?1
+                 UNION ALL
+                 SELECT sender_jid AS member_jid, 0 AS is_admin FROM messages
                  WHERE chat_jid = ?1 AND from_me = 0 AND sender_jid != '' AND sender_jid != ?1
              ) gm
              LEFT JOIN lid_map lm ON lm.lid = gm.member_jid
              LEFT JOIN contacts c_res ON c_res.jid = lm.pn
              LEFT JOIN contacts c_raw ON c_raw.jid = gm.member_jid
+             GROUP BY canonical_jid
              LIMIT 250",
         )?;
         let me_tag = jid_user_tag(exclude_me_jid);
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for row in stmt.query_map(params![chat_jid], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i32>(2)? != 0,
+            ))
         })? {
-            let (jid, resolved) = row?;
+            let (jid, resolved, is_admin) = row?;
             if jid.is_empty() || jid == chat_jid {
                 continue;
             }
@@ -588,14 +675,259 @@ impl Archive {
                 jid,
                 display_name,
                 user_tag: tag,
+                is_admin,
             });
         }
         out.sort_by(|a, b| {
-            a.display_name
-                .to_lowercase()
-                .cmp(&b.display_name.to_lowercase())
+            b.is_admin
+                .cmp(&a.is_admin)
+                .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
         });
         Ok(out)
+    }
+
+    pub fn set_chat_avatar(&self, chat_jid: &str, path: &Path) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET avatar_path = ?2 WHERE jid = ?1",
+            params![chat_jid, path.to_string_lossy().as_ref()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_description(&self, chat_jid: &str, desc: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET description = ?2 WHERE jid = ?1",
+            params![chat_jid, desc.trim()],
+        )?;
+        Ok(())
+    }
+
+    pub fn chat_description(&self, chat_jid: &str) -> String {
+        self.conn
+            .query_row(
+                "SELECT description FROM chats WHERE jid = ?1",
+                params![chat_jid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub fn set_message_starred(&self, chat_jid: &str, msg_id: &str, starred: bool) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE messages SET starred = ?3 WHERE chat_jid = ?1 AND id = ?2",
+            params![chat_jid, msg_id, i32::from(starred)],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn list_starred_messages(&self, limit: usize) -> Result<Vec<ChatMessage>> {
+        let sql = format!(
+            "{} WHERE m.starred = 1 AND m.deleted = 0 ORDER BY m.ts DESC LIMIT ?1",
+            message_select_sql()
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut out = Vec::new();
+        for row in stmt.query_map(params![limit as i64], row_to_message)? {
+            out.push(row?);
+        }
+        self.attach_polls(&mut out, "");
+        Ok(out)
+    }
+
+    pub fn get_message(&self, chat_jid: &str, msg_id: &str) -> Result<Option<ChatMessage>> {
+        let sql = format!(
+            "{} WHERE m.chat_jid = ?1 AND m.id = ?2 LIMIT 1",
+            message_select_sql()
+        );
+        let mut msg = self
+            .conn
+            .query_row(&sql, params![chat_jid, msg_id], row_to_message)
+            .optional()?;
+        if let Some(m) = msg.as_mut()
+            && m.kind == MessageKind::Poll
+        {
+            m.poll = self.load_poll_data(chat_jid, msg_id, "");
+        }
+        Ok(msg)
+    }
+
+    pub fn add_fav_sticker(&self, id: &str, path: &Path, created_ts: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO fav_stickers(id, path, created_ts) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET path = excluded.path, created_ts = excluded.created_ts",
+            params![id, path.to_string_lossy().as_ref(), created_ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_fav_sticker(&self, id: &str) -> Result<Option<PathBuf>> {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT path FROM fav_stickers WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        self.conn
+            .execute("DELETE FROM fav_stickers WHERE id = ?1", params![id])?;
+        Ok(existing.map(PathBuf::from))
+    }
+
+    pub fn list_fav_stickers(&self, limit: usize) -> Result<Vec<FavSticker>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, path, created_ts FROM fav_stickers ORDER BY created_ts DESC LIMIT ?1",
+        )?;
+        let mut out = Vec::new();
+        for row in stmt.query_map(params![limit as i64], |r| {
+            Ok(FavSticker {
+                id: r.get(0)?,
+                path: PathBuf::from(r.get::<_, String>(1)?),
+                created_ts: r.get(2)?,
+            })
+        })? {
+            let st = row?;
+            if st.path.is_file() {
+                out.push(st);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_poll(
+        &self,
+        chat_jid: &str,
+        msg_id: &str,
+        creator_jid: &str,
+        secret: Option<&[u8]>,
+        question: &str,
+        selectable: u32,
+        options: &[String],
+    ) -> Result<()> {
+        let encoded_opts = options.join("\x1F");
+        self.conn.execute(
+            "INSERT INTO polls(chat_jid, msg_id, creator_jid, secret, question, selectable, options_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(chat_jid, msg_id) DO UPDATE SET
+               creator_jid = CASE WHEN excluded.creator_jid != '' THEN excluded.creator_jid ELSE polls.creator_jid END,
+               secret = COALESCE(excluded.secret, polls.secret),
+               question = excluded.question,
+               selectable = excluded.selectable,
+               options_text = excluded.options_text",
+            params![
+                chat_jid,
+                msg_id,
+                creator_jid,
+                secret,
+                question,
+                selectable,
+                encoded_opts
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn poll_meta(
+        &self,
+        chat_jid: &str,
+        msg_id: &str,
+    ) -> Result<Option<(String, Option<Vec<u8>>, String, u32, Vec<String>)>> {
+        self.conn
+            .query_row(
+                "SELECT creator_jid, secret, question, selectable, options_text
+                 FROM polls WHERE chat_jid = ?1 AND msg_id = ?2",
+                params![chat_jid, msg_id],
+                |r| {
+                    let opts_raw: String = r.get(4)?;
+                    let options = if opts_raw.is_empty() {
+                        Vec::new()
+                    } else {
+                        opts_raw.split('\x1F').map(str::to_owned).collect()
+                    };
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, options))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn save_poll_vote(
+        &self,
+        chat_jid: &str,
+        msg_id: &str,
+        voter_jid: &str,
+        choices: &[usize],
+        ts: i64,
+    ) -> Result<()> {
+        let encoded = choices
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        self.conn.execute(
+            "INSERT INTO poll_votes(chat_jid, msg_id, voter_jid, choices_text, ts)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(chat_jid, msg_id, voter_jid) DO UPDATE SET
+               choices_text = CASE WHEN excluded.ts >= poll_votes.ts THEN excluded.choices_text ELSE poll_votes.choices_text END,
+               ts = MAX(poll_votes.ts, excluded.ts)",
+            params![chat_jid, msg_id, voter_jid, encoded, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_poll_data(&self, chat_jid: &str, msg_id: &str, me_jid: &str) -> Option<PollData> {
+        let (_, _, question, selectable, opt_names) = self.poll_meta(chat_jid, msg_id).ok()??;
+        let mut counts = vec![0u32; opt_names.len()];
+        let mut my_votes = vec![false; opt_names.len()];
+        let me_tag = jid_user_tag(me_jid);
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT voter_jid, choices_text FROM poll_votes WHERE chat_jid = ?1 AND msg_id = ?2",
+        ) && let Ok(rows) = stmt.query_map(params![chat_jid, msg_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for row in rows.flatten() {
+                let (voter, choices_raw) = row;
+                let voter_tag = jid_user_tag(&voter);
+                let is_me = voter == "me" || (!me_tag.is_empty() && voter_tag == me_tag);
+                for tok in choices_raw.split(',').filter(|s| !s.is_empty()) {
+                    if let Ok(idx) = tok.parse::<usize>()
+                        && idx < counts.len()
+                    {
+                        counts[idx] = counts[idx].saturating_add(1);
+                        if is_me {
+                            my_votes[idx] = true;
+                        }
+                    }
+                }
+            }
+        }
+        let total_votes: u32 = counts.iter().sum();
+        let options = opt_names
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| PollOptionData {
+                name,
+                votes: counts[i],
+                voted_by_me: my_votes[i],
+            })
+            .collect();
+        Some(PollData {
+            question,
+            selectable_count: selectable,
+            options,
+            total_votes,
+        })
+    }
+
+    pub fn attach_polls(&self, messages: &mut [ChatMessage], me_jid: &str) {
+        for m in messages {
+            if m.kind == MessageKind::Poll && !m.deleted {
+                m.poll = self.load_poll_data(&m.chat_jid, &m.id, me_jid);
+            }
+        }
     }
 
     /// Rewrites WhatsApp wire mention tokens (`@628123...` or `@12345lid`) to readable `@NamaKontak`.
@@ -914,13 +1246,16 @@ impl Archive {
             None => (None, None, None, None, None),
         };
 
+        let extra_data = encode_extra_data(msg);
+
         self.conn.execute(
             "INSERT INTO messages(
                  id, chat_jid, sender_jid, sender_name, from_me, ts, kind, body,
                  quote_id, quote_sender, quote_text, reactions,
                  media_name, media_mime, media_size, media_path, thumb_path,
-                 status, edited, deleted, view_once, mentions_me
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                 status, edited, deleted, view_once, mentions_me,
+                 starred, forwarded, extra_data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
              ON CONFLICT(chat_jid, id) DO UPDATE SET
                  sender_jid = CASE
                      WHEN messages.sender_jid = messages.chat_jid AND excluded.sender_jid != excluded.chat_jid
@@ -942,7 +1277,10 @@ impl Archive {
                  edited = MAX(messages.edited, excluded.edited),
                  deleted = MAX(messages.deleted, excluded.deleted),
                  view_once = MAX(messages.view_once, excluded.view_once),
-                 mentions_me = MAX(messages.mentions_me, excluded.mentions_me)",
+                 mentions_me = MAX(messages.mentions_me, excluded.mentions_me),
+                 starred = MAX(messages.starred, excluded.starred),
+                 forwarded = MAX(messages.forwarded, excluded.forwarded),
+                 extra_data = COALESCE(excluded.extra_data, messages.extra_data)",
             params![
                 msg.id,
                 msg.chat_jid,
@@ -966,6 +1304,9 @@ impl Archive {
                 i32::from(msg.deleted),
                 i32::from(msg.view_once),
                 i32::from(msg.mentions_me),
+                i32::from(msg.starred),
+                i32::from(msg.forwarded),
+                extra_data,
             ],
         )?;
 
@@ -1175,7 +1516,7 @@ impl Archive {
         let q = query.trim();
         let mut out = Vec::new();
         let filter_clause = match filter {
-            ChatFilter::All => "ch.archived = 0",
+            ChatFilter::All | ChatFilter::Starred => "ch.archived = 0",
             ChatFilter::Unread => "ch.archived = 0 AND ch.unread > 0",
             ChatFilter::Groups => "ch.archived = 0 AND ch.is_group = 1",
             ChatFilter::Archived => "ch.archived = 1",
@@ -1191,7 +1532,8 @@ impl Archive {
                         ELSE ch.name
                     END AS resolved_name,
                     ch.is_group, ch.last_ts, ch.last_preview, ch.unread,
-                    ch.pinned, ch.archived, ch.muted, ch.ephemeral_secs, ch.unread_mentions
+                    ch.pinned, ch.archived, ch.muted, ch.ephemeral_secs, ch.unread_mentions,
+                    ch.avatar_path
              FROM chats ch
              LEFT JOIN lid_map lm ON lm.lid = ch.jid
              LEFT JOIN contacts c_res ON c_res.jid = lm.pn
@@ -1278,6 +1620,8 @@ impl Archive {
             rows_vec.truncate(limit);
         }
         rows_vec.reverse();
+        let me_jid = self.get_meta("me_jid").ok().flatten().unwrap_or_default();
+        self.attach_polls(&mut rows_vec, &me_jid);
         Ok((rows_vec, has_more))
     }
 
@@ -1363,15 +1707,20 @@ impl Archive {
                     muted,
                     ephemeral_secs,
                     unread_mentions: 0,
+                    avatar_path: None,
                 })?;
             }
+            db.set_chat_description(
+                "120363000099@g.us",
+                "Grup pengembangan WhatsLite — fokus ringan, cepat, hemat RAM, tanpa bloatware.",
+            )?;
             db.upsert_saved_contact("62811100004@s.whatsapp.net", "Andi Pratama")?;
-            db.upsert_group_members(
+            db.upsert_group_members_with_roles(
                 "120363000099@g.us",
                 &[
-                    "62811100001@s.whatsapp.net".into(),
-                    "62811100002@s.whatsapp.net".into(),
-                    "62811100004@s.whatsapp.net".into(),
+                    ("62811100001@s.whatsapp.net".into(), true),
+                    ("62811100002@s.whatsapp.net".into(), false),
+                    ("62811100004@s.whatsapp.net".into(), false),
                 ],
             )?;
             let samples = [
@@ -1569,11 +1918,170 @@ impl Archive {
                         deleted: false,
                         view_once,
                         mentions_me,
+                        starred: id == "demo-2",
+                        forwarded: false,
+                        poll: None,
+                        location: None,
+                        contact: None,
                     },
                     None,
                     !from_me && chat == "120363000099@g.us",
                 )?;
             }
+
+            // Demo Voice Note (Opus .ogg synthesized by backend) in Budi's chat
+            db.upsert_message(
+                &ChatMessage {
+                    id: "demo-voice".into(),
+                    chat_jid: "62811100001@s.whatsapp.net".into(),
+                    sender_jid: "62811100001@s.whatsapp.net".into(),
+                    sender_name: "Budi Santoso".into(),
+                    from_me: false,
+                    ts: now - 30,
+                    kind: MessageKind::Audio,
+                    body: String::new(),
+                    quote: None,
+                    reactions: String::new(),
+                    media: Some(MediaMeta {
+                        file_name: Some("pesan-suara.ogg".into()),
+                        mime: Some("audio/ogg; codecs=opus".into()),
+                        size: Some(12_400),
+                        local_path: None,
+                        thumb_path: None,
+                        has_download_key: false,
+                    }),
+                    status: MessageStatus::Sent,
+                    edited: false,
+                    deleted: false,
+                    view_once: false,
+                    mentions_me: false,
+                    starred: false,
+                    forwarded: false,
+                    poll: None,
+                    location: None,
+                    contact: None,
+                },
+                None,
+                false,
+            )?;
+
+            // Demo Location + Contact card + Interactive Poll in group chat
+            db.upsert_message(
+                &ChatMessage {
+                    id: "demo-loc".into(),
+                    chat_jid: "120363000099@g.us".into(),
+                    sender_jid: "62811100001@s.whatsapp.net".into(),
+                    sender_name: "Budi Santoso".into(),
+                    from_me: false,
+                    ts: now - 210,
+                    kind: MessageKind::Location,
+                    body: "Ketemu di sini jam 10 ya!".into(),
+                    quote: None,
+                    reactions: String::new(),
+                    media: None,
+                    status: MessageStatus::Sent,
+                    edited: false,
+                    deleted: false,
+                    view_once: false,
+                    mentions_me: false,
+                    starred: false,
+                    forwarded: false,
+                    poll: None,
+                    location: Some(LocationData {
+                        lat: -6.175392,
+                        lon: 106.827153,
+                        name: "Monumen Nasional (Monas)".into(),
+                        address: "Gambir, Jakarta Pusat".into(),
+                    }),
+                    contact: None,
+                },
+                None,
+                false,
+            )?;
+            db.upsert_message(
+                &ChatMessage {
+                    id: "demo-vcard".into(),
+                    chat_jid: "120363000099@g.us".into(),
+                    sender_jid: "62811100002@s.whatsapp.net".into(),
+                    sender_name: "Siti Rahma".into(),
+                    from_me: false,
+                    ts: now - 190,
+                    kind: MessageKind::Contact,
+                    body: String::new(),
+                    quote: None,
+                    reactions: String::new(),
+                    media: None,
+                    status: MessageStatus::Sent,
+                    edited: false,
+                    deleted: false,
+                    view_once: false,
+                    mentions_me: false,
+                    starred: false,
+                    forwarded: false,
+                    poll: None,
+                    location: None,
+                    contact: Some(ContactCardData {
+                        display_name: "Andi Pratama".into(),
+                        phone: "+62811100004".into(),
+                    }),
+                },
+                None,
+                false,
+            )?;
+            db.upsert_poll(
+                "120363000099@g.us",
+                "demo-poll",
+                "62811100001@s.whatsapp.net",
+                None,
+                "Fitur favorit di WhatsLite v0.6.0?",
+                1,
+                &[
+                    "Pemutar Voice Note 1x/1.5x/2x".into(),
+                    "Lightbox Foto & Avatar Ringan".into(),
+                    "Stiker Favorit & Emoji Picker".into(),
+                ],
+            )?;
+            db.save_poll_vote(
+                "120363000099@g.us",
+                "demo-poll",
+                "62811100001@s.whatsapp.net",
+                &[0],
+                now - 150,
+            )?;
+            db.save_poll_vote(
+                "120363000099@g.us",
+                "demo-poll",
+                "62811100002@s.whatsapp.net",
+                &[1],
+                now - 140,
+            )?;
+            db.upsert_message(
+                &ChatMessage {
+                    id: "demo-poll".into(),
+                    chat_jid: "120363000099@g.us".into(),
+                    sender_jid: "62811100001@s.whatsapp.net".into(),
+                    sender_name: "Budi Santoso".into(),
+                    from_me: false,
+                    ts: now - 160,
+                    kind: MessageKind::Poll,
+                    body: "Fitur favorit di WhatsLite v0.6.0?".into(),
+                    quote: None,
+                    reactions: String::new(),
+                    media: None,
+                    status: MessageStatus::Sent,
+                    edited: false,
+                    deleted: false,
+                    view_once: false,
+                    mentions_me: false,
+                    starred: false,
+                    forwarded: false,
+                    poll: None,
+                    location: None,
+                    contact: None,
+                },
+                None,
+                false,
+            )?;
             Ok(())
         })
     }
@@ -1595,7 +2103,7 @@ fn message_select_sql() -> &'static str {
             m.media_name, m.media_mime, m.media_size, m.media_path, m.thumb_path,
             m.status, m.edited, m.deleted,
             EXISTS(SELECT 1 FROM media_raw r WHERE r.chat_jid = m.chat_jid AND r.msg_id = m.id),
-            m.view_once, m.mentions_me
+            m.view_once, m.mentions_me, m.starred, m.forwarded, m.extra_data
      FROM messages m
      LEFT JOIN lid_map lm ON lm.lid = m.sender_jid
      LEFT JOIN contacts c_res ON c_res.jid = lm.pn
@@ -1611,6 +2119,36 @@ fn message_preview(msg: &ChatMessage) -> String {
     }
     if msg.kind == MessageKind::Sticker {
         return "[Stiker]".into();
+    }
+    if msg.kind == MessageKind::Poll {
+        let q = msg
+            .poll
+            .as_ref()
+            .map(|p| p.question.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(msg.body.as_str());
+        return format!("📊 {q}");
+    }
+    if msg.kind == MessageKind::Location {
+        let loc = msg
+            .location
+            .as_ref()
+            .map(|l| l.name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Lokasi");
+        return format!("📍 {loc}");
+    }
+    if msg.kind == MessageKind::Contact {
+        let cname = msg
+            .contact
+            .as_ref()
+            .map(|c| c.display_name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Kontak");
+        return format!("👤 {cname}");
+    }
+    if msg.kind == MessageKind::Audio {
+        return "🎤 Pesan suara".into();
     }
     let text = if !msg.body.is_empty() {
         msg.body.as_str()
@@ -1634,7 +2172,54 @@ fn message_preview(msg: &ChatMessage) -> String {
     }
 }
 
+fn encode_extra_data(msg: &ChatMessage) -> Option<String> {
+    if let Some(loc) = &msg.location {
+        let n = loc.name.replace(['\x1F', '\n', '\r'], " ");
+        let a = loc.address.replace(['\x1F', '\n', '\r'], " ");
+        return Some(format!("L\x1F{}\x1F{}\x1F{n}\x1F{a}", loc.lat, loc.lon));
+    }
+    if let Some(c) = &msg.contact {
+        let n = c.display_name.replace(['\x1F', '\n', '\r'], " ");
+        let p = c.phone.replace(['\x1F', '\n', '\r'], " ");
+        return Some(format!("C\x1F{n}\x1F{p}"));
+    }
+    None
+}
+
+fn decode_extra_data(
+    raw: Option<&str>,
+) -> (Option<LocationData>, Option<ContactCardData>) {
+    let Some(s) = raw else {
+        return (None, None);
+    };
+    let parts: Vec<&str> = s.split('\x1F').collect();
+    match parts.first().copied() {
+        Some("L") if parts.len() >= 5 => {
+            let lat = parts[1].parse::<f64>().unwrap_or(0.0);
+            let lon = parts[2].parse::<f64>().unwrap_or(0.0);
+            (
+                Some(LocationData {
+                    lat,
+                    lon,
+                    name: parts[3].to_owned(),
+                    address: parts[4].to_owned(),
+                }),
+                None,
+            )
+        }
+        Some("C") if parts.len() >= 3 => (
+            None,
+            Some(ContactCardData {
+                display_name: parts[1].to_owned(),
+                phone: parts[2].to_owned(),
+            }),
+        ),
+        _ => (None, None),
+    }
+}
+
 fn row_to_chat(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSummary> {
+    let avatar: Option<String> = row.get(11)?;
     Ok(ChatSummary {
         jid: row.get(0)?,
         name: row.get(1)?,
@@ -1647,6 +2232,7 @@ fn row_to_chat(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSummary> {
         muted: row.get::<_, i32>(8)? != 0,
         ephemeral_secs: row.get::<_, u32>(9)?,
         unread_mentions: row.get::<_, u32>(10)?,
+        avatar_path: avatar.filter(|s| !s.is_empty()).map(PathBuf::from),
     })
 }
 
@@ -1671,9 +2257,23 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
     let has_key: bool = row.get::<_, i32>(20)? != 0;
     let view_once: bool = row.get::<_, i32>(21)? != 0;
     let mentions_me: bool = row.get::<_, i32>(22)? != 0;
+    let starred: bool = row.get::<_, i32>(23)? != 0;
+    let forwarded: bool = row.get::<_, i32>(24)? != 0;
+    let extra_raw: Option<String> = row.get(25)?;
+    let (location, contact) = if deleted {
+        (None, None)
+    } else {
+        decode_extra_data(extra_raw.as_deref())
+    };
     let media = if !deleted
-        && (kind != MessageKind::Text
-            || media_name.is_some()
+        && (matches!(
+            kind,
+            MessageKind::Image
+                | MessageKind::Document
+                | MessageKind::Audio
+                | MessageKind::Video
+                | MessageKind::Sticker
+        ) || media_name.is_some()
             || media_path.is_some()
             || thumb_path.is_some()
             || has_key)
@@ -1707,6 +2307,11 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
         deleted,
         view_once,
         mentions_me,
+        starred,
+        forwarded,
+        poll: None,
+        location,
+        contact,
     })
 }
 
@@ -1742,6 +2347,11 @@ mod tests {
                         deleted: false,
                         view_once: false,
                         mentions_me: false,
+                        starred: false,
+                        forwarded: false,
+                        poll: None,
+                        location: None,
+                        contact: None,
                     },
                     None,
                     i % 2 != 0,
@@ -1794,6 +2404,7 @@ mod tests {
             muted: false,
             ephemeral_secs: 0,
             unread_mentions: 0,
+            avatar_path: None,
         })
         .unwrap();
         db.upsert_saved_contact(pn, "Mas Raka Kantor").unwrap();
@@ -1823,6 +2434,11 @@ mod tests {
                 deleted: false,
                 view_once: false,
                 mentions_me: false,
+                starred: false,
+                forwarded: false,
+                poll: None,
+                location: None,
+                contact: None,
             },
             None,
             false,
@@ -1846,6 +2462,11 @@ mod tests {
                 deleted: false,
                 view_once: false,
                 mentions_me: false,
+                starred: false,
+                forwarded: false,
+                poll: None,
+                location: None,
+                contact: None,
             },
             None,
             false,
@@ -1881,6 +2502,11 @@ mod tests {
                     deleted: false,
                     view_once: false,
                     mentions_me: false,
+                    starred: false,
+                    forwarded: false,
+                    poll: None,
+                    location: None,
+                    contact: None,
                 },
                 None,
                 false,
@@ -1946,6 +2572,7 @@ mod tests {
                 muted: false,
                 ephemeral_secs: 0,
                 unread_mentions: 0,
+                avatar_path: None,
             })
             .unwrap();
         }
@@ -2021,7 +2648,22 @@ mod tests {
             .list_group_members("120363000099@g.us", "me@s.whatsapp.net")
             .unwrap();
         assert_eq!(members.len(), 3);
-        assert_eq!(members[0].display_name, "Andi Pratama");
+        // Admin sorts first (Budi Santoso), then alphabetical.
+        assert_eq!(members[0].display_name, "Budi Santoso");
+        assert!(members[0].is_admin);
+
+        // Starred, Poll, Location, and Contact demo records must load cleanly.
+        let starred = db.list_starred_messages(20).unwrap();
+        assert_eq!(starred.len(), 1);
+        assert_eq!(starred[0].id, "demo-2");
+
+        let (gmsgs, _) = db.load_messages("120363000099@g.us", None, 20).unwrap();
+        let poll_msg = gmsgs.iter().find(|m| m.id == "demo-poll").unwrap();
+        assert_eq!(poll_msg.poll.as_ref().unwrap().total_votes, 2);
+        let loc_msg = gmsgs.iter().find(|m| m.id == "demo-loc").unwrap();
+        assert!(loc_msg.location.as_ref().unwrap().name.contains("Monas"));
+        let vc_msg = gmsgs.iter().find(|m| m.id == "demo-vcard").unwrap();
+        assert_eq!(vc_msg.contact.as_ref().unwrap().phone, "+62811100004");
 
         // Opening/reading the group clears unread_mentions badge.
         db.mark_chat_read("120363000099@g.us").unwrap();

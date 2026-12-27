@@ -310,6 +310,80 @@ pub fn prepare_wallpaper_cache(src: &Path, dst_png: &Path) -> Result<(), String>
     encode_bgra_to_png(decoded.width, decoded.height, &decoded.pixels, dst_png)
 }
 
+/// Decodes a contact/group avatar, center-crops to a crisp `size x size` square, and applies
+/// an anti-aliased circular alpha mask in premultiplied 32bpp BGRA (zero D2D layers needed).
+pub fn decode_circular_avatar(path: &Path, size: u32) -> Option<DecodedThumb> {
+    let target = size.clamp(16, 128);
+    let src = decode_thumbnail(path, target * 2, target * 2)?;
+    let sw = src.width;
+    let sh = src.height;
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    let side = sw.min(sh);
+    let crop_x = (sw - side) / 2;
+    let crop_y = (sh - side) / 2;
+
+    let mut out = vec![0u8; (target as usize) * (target as usize) * 4];
+    let center = (target as f64 - 1.0) * 0.5;
+    let radius = (target as f64) * 0.5 - 0.5;
+
+    for dy in 0..target {
+        let sy_f = (crop_y as f64)
+            + (((dy as f64 + 0.5) * (side as f64) / (target as f64)) - 0.5)
+                .clamp(0.0, (side.saturating_sub(1)) as f64);
+        let sy0 = (sy_f.floor() as u32).min(sh - 1);
+        let sy1 = (sy0 + 1).min(sh - 1);
+        let fy = sy_f - sy0 as f64;
+        let fy_dist = dy as f64 - center;
+
+        for dx in 0..target {
+            let fx_dist = dx as f64 - center;
+            let dist = (fx_dist * fx_dist + fy_dist * fy_dist).sqrt();
+            let mask = (radius - dist + 0.5).clamp(0.0, 1.0);
+            if mask <= 0.0 {
+                continue;
+            }
+
+            let sx_f = (crop_x as f64)
+                + (((dx as f64 + 0.5) * (side as f64) / (target as f64)) - 0.5)
+                    .clamp(0.0, (side.saturating_sub(1)) as f64);
+            let sx0 = (sx_f.floor() as u32).min(sw - 1);
+            let sx1 = (sx0 + 1).min(sw - 1);
+            let fx = sx_f - sx0 as f64;
+
+            let sample = |x: u32, y: u32| -> [f64; 4] {
+                let idx = ((y as usize) * (sw as usize) + (x as usize)) * 4;
+                [
+                    src.pixels[idx] as f64,
+                    src.pixels[idx + 1] as f64,
+                    src.pixels[idx + 2] as f64,
+                    src.pixels[idx + 3] as f64,
+                ]
+            };
+            let p00 = sample(sx0, sy0);
+            let p10 = sample(sx1, sy0);
+            let p01 = sample(sx0, sy1);
+            let p11 = sample(sx1, sy1);
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let di = ((dy as usize) * (target as usize) + (dx as usize)) * 4;
+            for c in 0..4 {
+                let v = (p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11) * mask;
+                out[di + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    Some(DecodedThumb {
+        width: target,
+        height: target,
+        pixels: out,
+    })
+}
+
 pub fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if src_w <= max_w && src_h <= max_h {
         return (src_w.max(1), src_h.max(1));
@@ -384,5 +458,24 @@ mod tests {
         assert_eq!(decoded.pixels[3], 255);
         let right_idx = (15 * 4) as usize;
         assert_eq!(decoded.pixels[right_idx + 3], 0);
+    }
+
+    #[test]
+    fn circular_avatar_masks_corners_to_transparent() {
+        let _com = ComGuard::init_sta();
+        let dir = tempfile::tempdir().unwrap();
+        let png_path = dir.path().join("avatar.png");
+        let (w, h) = (48u32, 48u32);
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for px in bgra.chunks_exact_mut(4) {
+            px.copy_from_slice(&[200, 140, 40, 255]);
+        }
+        encode_bgra_to_png(w, h, &bgra, &png_path).unwrap();
+        let circle = decode_circular_avatar(&png_path, 36).unwrap();
+        assert_eq!((circle.width, circle.height), (36, 36));
+        // Top-left corner (0,0) must be fully transparent; center (18,18) must be opaque.
+        assert_eq!(circle.pixels[3], 0);
+        let center_idx = ((18 * 36 + 18) * 4) as usize;
+        assert_eq!(circle.pixels[center_idx + 3], 255);
     }
 }

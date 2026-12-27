@@ -2,7 +2,7 @@
 
 [package]
 name = "whatslite"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 description = "WhatsLite: ultra-lightweight native Windows WhatsApp client built with Rust, Win32 Direct2D, and whatsapp-rust"
@@ -19,6 +19,8 @@ path = "src/main.rs"
 anyhow = "1"
 image-webp = "0.2"
 log = "0.4"
+mousiki = "0.2"
+ogg = "0.9"
 qrcode = { version = "0.14", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros", "fs", "net"] }
@@ -41,6 +43,7 @@ windows-sys = { version = "0.60", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

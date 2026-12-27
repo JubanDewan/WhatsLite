@@ -11,19 +11,34 @@ use windows_sys::Win32::Foundation::{COLORREF, RECT};
 use windows_sys::Win32::Graphics::Gdi::HDC;
 
 use crate::model::{
-    AppearanceConfig, ChatFilter, ChatMessage, ChatSummary, EditTarget, GalleryItem, GalleryTab,
-    GroupMember, LinkState, MessageKind, MessageStatus, PendingFile, Quote, format_bytes,
-    format_date_divider, format_ephemeral_duration, format_short_time, local_day_key, short_jid,
+    AppearanceConfig, ChatFilter, ChatInfoDetails, ChatMessage, ChatSummary, EditTarget,
+    FavSticker, GalleryItem, GalleryTab, GroupMember, LinkState, MessageKind, MessageStatus,
+    PendingFile, PickerTab, Quote, VoicePlaybackState, format_bytes, format_date_divider,
+    format_duration_ms, format_ephemeral_duration, format_short_time, local_day_key,
+    name_initials, short_jid,
 };
 use crate::richtext::{RichText, parse_whatsapp_text};
 use crate::ui::d2d::{D2dRenderer, FrameCanvas, HAlign, TextStyle, VAlign};
 use crate::ui::theme::{Palette, rgb};
+
+/// Curated full-color emoji grid rendered via native Windows Segoe UI Emoji (0 KB bundled assets).
+pub const PICKER_EMOJIS: &[&str] = &[
+    "😀", "😃", "😄", "😁", "😂", "🤣", "😊", "😇",
+    "🥰", "😍", "😘", "😋", "😎", "🤩", "🤔", "🤨",
+    "😐", "🙄", "😏", "😮", "😢", "😭", "😤", "😡",
+    "😱", "🤯", "😴", "🤒", "🥳", "🤗", "🤭", "🤫",
+    "👍", "👎", "👌", "✌️", "🤞", "👏", "🙌", "🙏",
+    "🤝", "💪", "❤️", "🧡", "💛", "💚", "💙", "💜",
+    "🔥", "✨", "⭐", "🎉", "🎊", "💯", "✅", "❌",
+    "⚠️", "📌", "📎", "☕", "🍕", "🚀", "💻", "🎵",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiAction {
     SelectChat(usize),
     SelectFilter(ChatFilter),
     SelectSearchHit(usize),
+    SelectStarredHit(usize),
     ClearSearchHits,
     LoadOlder,
     ClickSend,
@@ -56,6 +71,34 @@ pub enum UiAction {
     ClickToggleNewChat,
     ClickSubmitNewChat,
     ClickOpenSelfChat,
+    // v0.6.0 actions
+    ClickVoicePlay(usize),
+    ClickVoiceSpeed,
+    ClickPollOption(usize, usize),
+    ClickLocation(usize),
+    ClickContactStartChat(usize),
+    ClickToggleEmojiPicker,
+    SelectPickerTab(PickerTab),
+    PickEmoji(usize),
+    PickFavSticker(usize),
+    ClickClosePicker,
+    ClickOpenChatInfo,
+    ClickCloseChatInfo,
+    SetChatTimer(u32),
+    ClickCopyInviteLink,
+    ClickInfoPin,
+    ClickInfoMute,
+    ClickInfoArchive,
+    ClickInfoOpenGallery,
+    ClickForwardTarget(usize),
+    ClickCloseForwardModal,
+    ClickLightboxZoomIn,
+    ClickLightboxZoomOut,
+    ClickLightboxZoomReset,
+    ClickLightboxCopy,
+    ClickLightboxSave,
+    ClickLightboxOpenExternal,
+    ClickCloseLightbox,
 }
 
 #[derive(Clone, Copy)]
@@ -82,21 +125,34 @@ pub struct ChatRowHit {
     pub chat_index: usize,
 }
 
+#[derive(Clone, Copy)]
+pub struct FavStickerHit {
+    pub rect: RECT,
+    pub idx: usize,
+}
+
 #[derive(Default)]
 pub struct FrameLayout {
     pub hits: Vec<HitRegion>,
     pub links: Vec<LinkHit>,
     pub bubbles: Vec<BubbleHit>,
     pub chat_rows: Vec<ChatRowHit>,
+    pub fav_sticker_hits: Vec<FavStickerHit>,
     /// Scroll offset (`msg_scroll` value from bottom) that centers each message in viewport.
     pub msg_scroll_targets: Vec<i32>,
     pub sidebar_rect: RECT,
     pub chat_list_rect: RECT,
     pub msg_view_rect: RECT,
     pub gallery_rect: RECT,
+    pub info_rect: RECT,
+    pub picker_rect: RECT,
+    pub forward_rect: RECT,
+    pub lightbox_viewport: RECT,
     pub max_chat_scroll: i32,
     pub max_msg_scroll: i32,
     pub max_gallery_scroll: i32,
+    pub max_info_scroll: i32,
+    pub max_forward_scroll: i32,
 }
 
 pub struct PaintState<'a> {
@@ -119,6 +175,9 @@ pub struct PaintState<'a> {
     pub gallery_tab: GalleryTab,
     pub gallery_items: &'a [GalleryItem],
     pub gallery_scroll: i32,
+    pub info_open: bool,
+    pub chat_info: Option<&'a ChatInfoDetails>,
+    pub info_scroll: i32,
     pub mention_candidates: &'a [GroupMember],
     pub mention_selected: usize,
     pub chats: &'a [ChatSummary],
@@ -126,6 +185,7 @@ pub struct PaintState<'a> {
     pub messages: &'a [ChatMessage],
     pub has_more_messages: bool,
     pub search_hits: Option<&'a [ChatMessage]>,
+    pub starred_hits: Option<&'a [ChatMessage]>,
     pub drafts: &'a HashMap<String, String>,
     pub reply_to: Option<&'a Quote>,
     pub edit_target: Option<&'a EditTarget>,
@@ -135,6 +195,19 @@ pub struct PaintState<'a> {
     pub chat_scroll: i32,
     pub msg_scroll: i32,
     pub hover_chat: Option<usize>,
+    // v0.6.0 state
+    pub voice_state: Option<&'a VoicePlaybackState>,
+    pub voice_speed_x10: u8,
+    pub picker_open: bool,
+    pub picker_tab: PickerTab,
+    pub picker_for_reaction: bool,
+    pub fav_stickers: &'a [FavSticker],
+    pub forward_open: bool,
+    pub forward_preview: &'a str,
+    pub forward_scroll: i32,
+    pub lightbox_path: Option<&'a Path>,
+    pub lightbox_zoom: u16,
+    pub lightbox_pan: (i32, i32),
 }
 
 #[inline]
@@ -182,8 +255,18 @@ pub fn compute_child_rects(
     sidebar_hidden: bool,
     inchat_search_open: bool,
     new_chat_open: bool,
-    gallery_open: bool,
+    right_panel_open: bool,
+    modal_overlay_open: bool,
 ) -> ChildRects {
+    if modal_overlay_open {
+        return ChildRects {
+            search_edit: None,
+            composer_edit: None,
+            phone_edit: None,
+            inchat_edit: None,
+            newchat_edit: None,
+        };
+    }
     let s = |v: i32| scale(v, dpi);
     if show_pairing {
         let card = pairing_card_rect(width, height, dpi);
@@ -241,13 +324,13 @@ pub fn compute_child_rects(
 
     let pane_x = if sidebar_hidden { 0 } else { sidebar_w + 1 };
     let pane_w = (width - pane_x).max(0);
-    let gallery_w = if has_active_chat {
-        gallery_panel_width(pane_w, dpi, gallery_open)
+    let drawer_w = if has_active_chat {
+        gallery_panel_width(pane_w, dpi, right_panel_open)
     } else {
         0
     };
-    let chat_right = if gallery_w > 0 {
-        width - gallery_w - 1
+    let chat_right = if drawer_w > 0 {
+        width - drawer_w - 1
     } else {
         width
     };
@@ -266,9 +349,9 @@ pub fn compute_child_rects(
     let send_w = s(76);
     let composer_edit = if has_active_chat {
         Some(RECT {
-            left: pane_x + s(14),
+            left: pane_x + s(48),
             top: height - composer_h + s(12),
-            right: (chat_right - send_w - s(24)).max(pane_x + s(80)),
+            right: (chat_right - send_w - s(24)).max(pane_x + s(100)),
             bottom: height - s(11),
         })
     } else {
@@ -295,7 +378,14 @@ pub fn paint_window(
     layout.links.clear();
     layout.bubbles.clear();
     layout.chat_rows.clear();
+    layout.fav_sticker_hits.clear();
     layout.msg_scroll_targets.clear();
+    layout.info_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    layout.picker_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    layout.forward_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    layout.lightbox_viewport = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    layout.max_info_scroll = 0;
+    layout.max_forward_scroll = 0;
     if st.width <= 0 || st.height <= 0 {
         return;
     }
@@ -306,6 +396,12 @@ pub fn paint_window(
             paint_pairing(cv, st, layout);
         } else {
             paint_main_view(cv, st, layout);
+            if st.forward_open {
+                paint_forward_modal(cv, st, layout);
+            }
+            if let Some(lb_path) = st.lightbox_path {
+                paint_lightbox_overlay(cv, st, layout, lb_path);
+            }
         }
     });
 }
@@ -764,25 +860,33 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         cv.rounded_card(search_frame, p.input_bg, p.border, s(6) as f32);
         sb_y += search_band_h;
 
-        // Quick chat filter chips: Semua / Belum / Grup / Arsip
+        // Quick chat filter chips: Semua / Belum / Grup / ⭐ / Arsip
         let chips = [
-            ("Semua", ChatFilter::All),
-            ("Belum", ChatFilter::Unread),
-            ("Grup", ChatFilter::Groups),
-            ("Arsip", ChatFilter::Archived),
+            ("Semua", ChatFilter::All, false),
+            ("Belum", ChatFilter::Unread, false),
+            ("Grup", ChatFilter::Groups, false),
+            ("⭐", ChatFilter::Starred, true),
+            ("Arsip", ChatFilter::Archived, false),
         ];
         let pad = s(8);
-        let chip_gap = s(4);
-        let avail_w = (sidebar_w - pad * 2 - chip_gap * 3).max(s(120));
-        let chip_w = avail_w / 4;
-        for (i, (label, flt)) in chips.iter().enumerate() {
-            let x = pad + (i as i32) * (chip_w + chip_gap);
+        let chip_gap = s(3);
+        let star_w = s(28);
+        let avail_w = (sidebar_w - pad * 2 - chip_gap * 4 - star_w).max(s(100));
+        let text_w = avail_w / 4;
+        let mut cx = pad;
+        for (i, (label, flt, is_star)) in chips.iter().enumerate() {
+            let w = if *is_star { star_w } else { text_w };
             let r = RECT {
-                left: x,
+                left: cx,
                 top: sb_y + s(3),
-                right: if i == 3 { sidebar_w - pad } else { x + chip_w },
+                right: if i == chips.len() - 1 {
+                    sidebar_w - pad
+                } else {
+                    cx + w
+                },
                 bottom: sb_y + filter_band_h - s(4),
             };
+            cx = r.right + chip_gap;
             let active = st.chat_filter == *flt;
             draw_button(
                 cv,
@@ -800,7 +904,7 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         }
         sb_y += filter_band_h;
 
-        // Chat list / search hits strictly clipped to `chat_list_rect`
+        // Chat list / search hits / starred messages strictly clipped to `chat_list_rect`
         let list_top = sb_y;
         layout.chat_list_rect = RECT {
             left: 0,
@@ -813,6 +917,9 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         cv.push_clip(layout.chat_list_rect);
         if let Some(hits) = st.search_hits {
             paint_search_hits(cv, st, layout, hits, list_top, sidebar_w);
+        } else if st.chat_filter == ChatFilter::Starred {
+            let starred = st.starred_hits.unwrap_or(&[]);
+            paint_starred_hits(cv, st, layout, starred, list_top, sidebar_w);
         } else {
             paint_chat_list(cv, st, layout, list_top, sidebar_w);
         }
@@ -969,6 +1076,22 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         let title = active_summary
             .map(|c| c.name.as_str())
             .unwrap_or(active_jid);
+        let av_sz = s(30);
+        let av_r = RECT {
+            left: title_left,
+            top: (header_h - av_sz) / 2,
+            right: title_left + av_sz,
+            bottom: (header_h + av_sz) / 2,
+        };
+        draw_contact_avatar(
+            cv,
+            active_summary.and_then(|c| c.avatar_path.as_deref()),
+            title,
+            active_jid,
+            av_r,
+            st.info_open.then_some(p.accent),
+        );
+        let text_start = av_r.right + s(8);
         let typing_label = st.typing_map.get(active_jid);
         let eph_secs = active_summary.map(|c| c.ephemeral_secs).unwrap_or(0);
         let eph_prefix = if eph_secs > 0 {
@@ -979,23 +1102,23 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         let subtitle = if let Some(typing) = typing_label {
             typing.clone()
         } else if active_summary.is_some_and(|c| c.is_group) {
-            format!("{eph_prefix}Grup · Ketik @ untuk tag anggota")
+            format!("{eph_prefix}Grup · Klik untuk Info & Timer · @ tag anggota")
         } else {
             format!(
-                "{eph_prefix}{} · Klik kanan pesan untuk balas/edit/hapus",
+                "{eph_prefix}{} · Klik untuk Info & Timer",
                 short_jid(active_jid)
             )
         };
         cv.draw_text(
             title,
             RECT {
-                left: title_left,
+                left: text_start,
                 top: s(5),
                 right: rx,
                 bottom: s(26),
             },
             TextStyle::Bold,
-            p.text,
+            if st.info_open { p.accent } else { p.text },
             HAlign::Left,
             VAlign::Center,
             false,
@@ -1004,7 +1127,7 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         cv.draw_text(
             &subtitle,
             RECT {
-                left: title_left,
+                left: text_start,
                 top: s(26),
                 right: rx,
                 bottom: header_h - s(4),
@@ -1024,6 +1147,17 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             false,
             true,
         );
+        if rx > title_left {
+            layout.hits.push(HitRegion {
+                rect: RECT {
+                    left: title_left,
+                    top: 0,
+                    right: rx,
+                    bottom: header_h,
+                },
+                action: UiAction::ClickOpenChatInfo,
+            });
+        }
     } else {
         cv.draw_text(
             "Pilih percakapan di sebelah kiri (Ctrl+K cari · Ctrl+N chat baru)",
@@ -1042,9 +1176,10 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         );
     }
 
-    // Split conversation pane when per-chat Gallery side panel is open
+    // Split conversation pane when Gallery OR Info Chat/Grup side panel is open (mutually exclusive)
+    let right_drawer_open = st.gallery_open || st.info_open;
     let gallery_w = if st.active_chat.is_some() {
-        gallery_panel_width(pane_w, st.dpi, st.gallery_open)
+        gallery_panel_width(pane_w, st.dpi, right_drawer_open)
     } else {
         0
     };
@@ -1207,6 +1342,8 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         // Floating @mention candidate popup in groups (drawn directly above composer/banners)
         if !st.mention_candidates.is_empty() {
             paint_mention_popup(cv, st, layout, pane_x, chat_pane_w, msg_bottom);
+        } else if st.picker_open {
+            paint_emoji_sticker_picker(cv, st, layout, pane_x, chat_pane_w, msg_bottom);
         }
 
         let mut bar_y = msg_bottom;
@@ -1471,11 +1608,31 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         );
         cv.hline(pane_x, chat_right, comp_top, p.border);
 
+        let emoji_btn = RECT {
+            left: pane_x + s(10),
+            top: comp_top + s(10),
+            right: pane_x + s(40),
+            bottom: st.height - s(10),
+        };
+        draw_button(
+            cv,
+            emoji_btn,
+            "☺",
+            if st.picker_open { p.accent } else { p.input_bg },
+            if st.picker_open { p.accent_text } else { p.text_muted },
+            TextStyle::Bold,
+            s(6) as f32,
+        );
+        layout.hits.push(HitRegion {
+            rect: emoji_btn,
+            action: UiAction::ClickToggleEmojiPicker,
+        });
+
         let send_w = s(76);
         let input_frame = RECT {
-            left: pane_x + s(10),
+            left: pane_x + s(45),
             top: comp_top + s(8),
-            right: (chat_right - send_w - s(20)).max(pane_x + s(80)),
+            right: (chat_right - send_w - s(20)).max(pane_x + s(100)),
             bottom: st.height - s(8),
         };
         cv.rounded_card(input_frame, p.input_bg, p.border, s(6) as f32);
@@ -1505,17 +1662,24 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             action: UiAction::ClickSend,
         });
 
-        // Per-chat Media / Dokumen / Tautan Gallery side panel
+        // Right side drawer: Per-chat Gallery OR Info Chat / Grup
         if gallery_w > 0 {
             cv.vline(chat_right, header_h + 1, st.height, p.border);
-            let gal_rect = RECT {
+            let drawer_rect = RECT {
                 left: chat_right + 1,
                 top: header_h + 1,
                 right: st.width,
                 bottom: st.height,
             };
-            layout.gallery_rect = gal_rect;
-            paint_gallery_panel(cv, st, layout, gal_rect);
+            if st.info_open {
+                layout.gallery_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                layout.max_gallery_scroll = 0;
+                layout.info_rect = drawer_rect;
+                paint_info_panel(cv, st, layout, drawer_rect);
+            } else {
+                layout.gallery_rect = drawer_rect;
+                paint_gallery_panel(cv, st, layout, drawer_rect);
+            }
         } else {
             layout.gallery_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             layout.max_gallery_scroll = 0;
@@ -1612,6 +1776,23 @@ fn paint_chat_list(
             );
         }
 
+        let av_sz = s(36);
+        let av_rect = RECT {
+            left: s(10),
+            top: y + (row_h - av_sz) / 2,
+            right: s(10) + av_sz,
+            bottom: y + (row_h + av_sz) / 2,
+        };
+        draw_contact_avatar(
+            cv,
+            chat.avatar_path.as_deref(),
+            &chat.name,
+            &chat.jid,
+            av_rect,
+            None,
+        );
+        let text_x = av_rect.right + s(10);
+
         let time_str = if chat.muted {
             format!("🔇 {}", format_short_time(chat.last_ts))
         } else {
@@ -1624,7 +1805,7 @@ fn paint_chat_list(
         cv.draw_text(
             &title,
             RECT {
-                left: s(12),
+                left: text_x,
                 top: y + s(8),
                 right: sidebar_w - time_w - s(10),
                 bottom: y + s(29),
@@ -1686,7 +1867,7 @@ fn paint_chat_list(
         cv.draw_text(
             preview_str,
             RECT {
-                left: s(12),
+                left: text_x,
                 top: y + s(31),
                 right: preview_right,
                 bottom: y + row_h - s(6),
@@ -1746,7 +1927,7 @@ fn paint_chat_list(
             );
         }
 
-        cv.hline(s(12), sidebar_w - s(8), y + row_h - 1, p.border);
+        cv.hline(text_x, sidebar_w - s(8), y + row_h - 1, p.border);
         let hit = clamp_rect_y(row_rect, list_top, st.height);
         if hit.bottom > hit.top {
             layout.hits.push(HitRegion {
@@ -1853,14 +2034,143 @@ fn paint_search_hits(
     }
 }
 
+fn paint_starred_hits(
+    cv: &mut FrameCanvas<'_>,
+    st: &PaintState<'_>,
+    layout: &mut FrameLayout,
+    hits: &[ChatMessage],
+    list_top: i32,
+    sidebar_w: i32,
+) {
+    let s = |v: i32| scale(v, st.dpi);
+    let p = st.palette;
+    let bar_h = s(28);
+    let bar = RECT {
+        left: 0,
+        top: list_top,
+        right: sidebar_w,
+        bottom: list_top + bar_h,
+    };
+    cv.fill_rect(bar, p.quote_bg);
+    cv.draw_text(
+        &format!("⭐ Pesan Berbintang ({})", hits.len()),
+        RECT {
+            left: s(10),
+            top: bar.top,
+            right: sidebar_w - s(10),
+            bottom: bar.bottom,
+        },
+        TextStyle::Small,
+        p.accent,
+        HAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+
+    let y0 = list_top + bar_h;
+    if hits.is_empty() {
+        layout.max_chat_scroll = 0;
+        cv.draw_text(
+            "Belum ada pesan berbintang.\nKlik kanan pesan → Bintangi pesan ⭐",
+            RECT {
+                left: s(12),
+                top: y0 + s(16),
+                right: sidebar_w - s(12),
+                bottom: y0 + s(64),
+            },
+            TextStyle::Small,
+            p.text_muted,
+            HAlign::Left,
+            VAlign::Top,
+            true,
+            false,
+        );
+        return;
+    }
+
+    let row_h = s(56);
+    let total_h = (hits.len() as i32) * row_h;
+    let view_h = (st.height - y0).max(1);
+    layout.max_chat_scroll = (total_h - view_h).max(0);
+    let scroll = st.chat_scroll.clamp(0, layout.max_chat_scroll);
+
+    for (idx, m) in hits.iter().enumerate() {
+        let y = y0 + (idx as i32) * row_h - scroll;
+        if y + row_h <= y0 || y >= st.height {
+            continue;
+        }
+        let r = RECT {
+            left: 0,
+            top: y,
+            right: sidebar_w,
+            bottom: y + row_h,
+        };
+        let chat_title = st
+            .chats
+            .iter()
+            .find(|c| c.jid == m.chat_jid)
+            .map(|c| c.name.as_str())
+            .unwrap_or(&m.sender_name);
+        cv.draw_text(
+            &format!("★ {chat_title} · {}", format_short_time(m.ts)),
+            RECT {
+                left: s(10),
+                top: y + s(7),
+                right: sidebar_w - s(10),
+                bottom: y + s(25),
+            },
+            TextStyle::Semibold,
+            p.text,
+            HAlign::Left,
+            VAlign::Center,
+            false,
+            true,
+        );
+        let preview = if !m.body.is_empty() {
+            m.body.as_str()
+        } else {
+            m.kind.label()
+        };
+        cv.draw_text(
+            preview,
+            RECT {
+                left: s(10),
+                top: y + s(27),
+                right: sidebar_w - s(10),
+                bottom: y + row_h - s(6),
+            },
+            TextStyle::Small,
+            p.text_muted,
+            HAlign::Left,
+            VAlign::Center,
+            false,
+            true,
+        );
+        cv.hline(s(10), sidebar_w - s(8), y + row_h - 1, p.border);
+        let hit = clamp_rect_y(r, y0, st.height);
+        if hit.bottom > hit.top {
+            layout.hits.push(HitRegion {
+                rect: hit,
+                action: UiAction::SelectStarredHit(idx),
+            });
+        }
+    }
+}
+
 struct MeasuredBubble {
     total_h: i32,
     bubble_w: i32,
     sender_h: i32,
+    fwd_h: i32,
     quote_h: i32,
     media_h: i32,
     is_photo_preview: bool,
     is_sticker_preview: bool,
+    is_voice_player: bool,
+    is_poll_card: bool,
+    is_location_card: bool,
+    is_contact_card: bool,
     body_h: i32,
     react_h: i32,
     rich: RichText,
@@ -2098,6 +2408,25 @@ fn paint_messages(
             cy += m.sender_h;
         }
 
+        if m.fwd_h > 0 {
+            cv.draw_text(
+                "↪ Diteruskan",
+                RECT {
+                    left: text_left,
+                    top: cy,
+                    right: text_right,
+                    bottom: cy + m.fwd_h,
+                },
+                TextStyle::Italic,
+                p.text_muted,
+                HAlign::Left,
+                VAlign::Center,
+                false,
+                true,
+            );
+            cy += m.fwd_h;
+        }
+
         if let Some(q) = &msg.quote
             && m.quote_h > 0
         {
@@ -2174,13 +2503,21 @@ fn paint_messages(
                 false,
             );
         } else {
-            if m.media_h > 0 && (msg.media.is_some() || msg.view_once || msg.kind != MessageKind::Text) {
+            if m.media_h > 0
+                && (msg.media.is_some()
+                    || msg.view_once
+                    || m.is_poll_card
+                    || m.is_location_card
+                    || m.is_contact_card
+                    || msg.kind != MessageKind::Text)
+            {
                 let m_rect = RECT {
                     left: text_left,
                     top: cy,
                     right: text_right,
                     bottom: cy + m.media_h - s(4),
                 };
+                let mut push_default_attachment_hit = true;
                 if msg.view_once {
                     cv.rounded_card(m_rect, p.quote_bg, p.accent, s(8) as f32);
                     let title = format!("① {} sekali lihat", msg.kind.label());
@@ -2214,6 +2551,432 @@ fn paint_messages(
                         false,
                         true,
                     );
+                } else if m.is_voice_player {
+                    push_default_attachment_hit = false;
+                    let is_this = st
+                        .voice_state
+                        .is_some_and(|v| v.chat_jid == msg.chat_jid && v.msg_id == msg.id);
+                    let is_playing = is_this && st.voice_state.is_some_and(|v| v.playing);
+                    cv.rounded_card(
+                        m_rect,
+                        p.quote_bg,
+                        if is_playing { p.accent } else { p.border },
+                        s(8) as f32,
+                    );
+                    let play_sz = s(32);
+                    let play_r = RECT {
+                        left: m_rect.left + s(8),
+                        top: m_rect.top + (m_rect.bottom - m_rect.top - play_sz) / 2,
+                        right: m_rect.left + s(8) + play_sz,
+                        bottom: m_rect.top + (m_rect.bottom - m_rect.top + play_sz) / 2,
+                    };
+                    cv.draw_circle(play_r, p.accent, p.accent);
+                    cv.draw_text(
+                        if is_playing { "⏸" } else { "▶" },
+                        play_r,
+                        TextStyle::Semibold,
+                        p.accent_text,
+                        HAlign::Center,
+                        VAlign::Center,
+                        false,
+                        false,
+                    );
+
+                    let spd_w = s(34);
+                    let spd_h = s(22);
+                    let spd_r = RECT {
+                        left: m_rect.right - spd_w - s(8),
+                        top: m_rect.top + (m_rect.bottom - m_rect.top - spd_h) / 2,
+                        right: m_rect.right - s(8),
+                        bottom: m_rect.top + (m_rect.bottom - m_rect.top + spd_h) / 2,
+                    };
+                    let spd_lbl = match st.voice_speed_x10 {
+                        15 => "1.5x",
+                        20 => "2x",
+                        _ => "1x",
+                    };
+                    draw_button(
+                        cv,
+                        spd_r,
+                        spd_lbl,
+                        if is_playing { p.accent } else { p.input_bg },
+                        if is_playing { p.accent_text } else { p.text },
+                        TextStyle::Small,
+                        (spd_h / 2) as f32,
+                    );
+
+                    let track_left = play_r.right + s(10);
+                    let track_right = spd_r.left - s(8);
+                    let track_w = (track_right - track_left).max(s(40));
+                    let track_y = m_rect.top + s(15);
+                    let track_r = RECT {
+                        left: track_left,
+                        top: track_y,
+                        right: track_right,
+                        bottom: track_y + s(5),
+                    };
+                    cv.rounded_card(track_r, p.border, p.border, s(2) as f32);
+                    let frac = if let Some(vs) = st.voice_state.filter(|_| is_this) {
+                        if vs.total_ms > 0 {
+                            (vs.pos_ms as f32 / vs.total_ms as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    let fill_w = ((track_w as f32) * frac).round() as i32;
+                    if fill_w > 0 {
+                        cv.rounded_card(
+                            RECT {
+                                left: track_left,
+                                top: track_y,
+                                right: (track_left + fill_w).min(track_right),
+                                bottom: track_y + s(5),
+                            },
+                            p.accent,
+                            p.accent,
+                            s(2) as f32,
+                        );
+                    }
+                    let voice_sub = if let Some(vs) = st.voice_state.filter(|_| is_this) {
+                        format!(
+                            "{} / {}",
+                            format_duration_ms(vs.pos_ms),
+                            format_duration_ms(vs.total_ms)
+                        )
+                    } else if msg
+                        .media
+                        .as_ref()
+                        .and_then(|mm| mm.local_path.as_ref())
+                        .is_some_and(|lp| lp.is_file())
+                    {
+                        let sz = msg
+                            .media
+                            .as_ref()
+                            .and_then(|mm| mm.size)
+                            .map(|b| format!(" · {}", format_bytes(b)))
+                            .unwrap_or_default();
+                        format!("Pesan suara{sz} · Klik ▶")
+                    } else {
+                        "Pesan suara · Klik ▶ unduh & putar".into()
+                    };
+                    cv.draw_text(
+                        &voice_sub,
+                        RECT {
+                            left: track_left,
+                            top: m_rect.top + s(23),
+                            right: track_right,
+                            bottom: m_rect.bottom - s(4),
+                        },
+                        TextStyle::Small,
+                        if is_playing { p.accent } else { p.text_muted },
+                        HAlign::Left,
+                        VAlign::Center,
+                        false,
+                        true,
+                    );
+
+                    let play_hit = clamp_rect_y(
+                        RECT {
+                            left: m_rect.left,
+                            top: m_rect.top,
+                            right: spd_r.left - s(2),
+                            bottom: m_rect.bottom,
+                        },
+                        top,
+                        bottom,
+                    );
+                    if play_hit.bottom > play_hit.top {
+                        layout.hits.push(HitRegion {
+                            rect: play_hit,
+                            action: UiAction::ClickVoicePlay(idx),
+                        });
+                    }
+                    let spd_hit = clamp_rect_y(spd_r, top, bottom);
+                    if spd_hit.bottom > spd_hit.top {
+                        layout.hits.push(HitRegion {
+                            rect: spd_hit,
+                            action: UiAction::ClickVoiceSpeed,
+                        });
+                    }
+                } else if m.is_poll_card
+                    && let Some(poll) = &msg.poll
+                {
+                    push_default_attachment_hit = false;
+                    let total_votes: u32 = poll.options.iter().map(|o| o.votes).sum();
+                    cv.draw_text(
+                        &format!("📊 {}", poll.question),
+                        RECT {
+                            left: m_rect.left,
+                            top: m_rect.top,
+                            right: m_rect.right,
+                            bottom: m_rect.top + s(22),
+                        },
+                        TextStyle::Semibold,
+                        p.text,
+                        HAlign::Left,
+                        VAlign::Center,
+                        false,
+                        true,
+                    );
+                    let mode_lbl = if poll.selectable_count == 1 {
+                        "Pilih satu"
+                    } else {
+                        "Pilih beberapa"
+                    };
+                    cv.draw_text(
+                        &format!("Polling · {mode_lbl} · {total_votes} suara"),
+                        RECT {
+                            left: m_rect.left,
+                            top: m_rect.top + s(21),
+                            right: m_rect.right,
+                            bottom: m_rect.top + s(37),
+                        },
+                        TextStyle::Small,
+                        p.text_muted,
+                        HAlign::Left,
+                        VAlign::Center,
+                        false,
+                        true,
+                    );
+                    let mut oy = m_rect.top + s(40);
+                    for (oi, opt) in poll.options.iter().take(12).enumerate() {
+                        let opt_r = RECT {
+                            left: m_rect.left,
+                            top: oy,
+                            right: m_rect.right,
+                            bottom: oy + s(28),
+                        };
+                        cv.rounded_card(
+                            opt_r,
+                            p.quote_bg,
+                            if opt.voted_by_me { p.accent } else { p.border },
+                            s(6) as f32,
+                        );
+                        if total_votes > 0 && opt.votes > 0 {
+                            let pct = (opt.votes as f32 / total_votes as f32).clamp(0.0, 1.0);
+                            let bw = (((opt_r.right - opt_r.left - 4) as f32) * pct).round() as i32;
+                            if bw > 2 {
+                                cv.fill_rect_alpha(
+                                    RECT {
+                                        left: opt_r.left + 2,
+                                        top: opt_r.top + 2,
+                                        right: (opt_r.left + 2 + bw).min(opt_r.right - 2),
+                                        bottom: opt_r.bottom - 2,
+                                    },
+                                    p.accent,
+                                    if opt.voted_by_me { 0.24 } else { 0.13 },
+                                );
+                            }
+                        }
+                        let opt_lbl = if opt.voted_by_me {
+                            format!("✓ {}", opt.name)
+                        } else {
+                            format!("○ {}", opt.name)
+                        };
+                        let cnt_w = s(34);
+                        cv.draw_text(
+                            &opt_lbl,
+                            RECT {
+                                left: opt_r.left + s(8),
+                                top: opt_r.top,
+                                right: opt_r.right - cnt_w - s(6),
+                                bottom: opt_r.bottom,
+                            },
+                            if opt.voted_by_me {
+                                TextStyle::Semibold
+                            } else {
+                                TextStyle::Small
+                            },
+                            if opt.voted_by_me { p.accent } else { p.text },
+                            HAlign::Left,
+                            VAlign::Center,
+                            false,
+                            true,
+                        );
+                        cv.draw_text(
+                            &opt.votes.to_string(),
+                            RECT {
+                                left: opt_r.right - cnt_w,
+                                top: opt_r.top,
+                                right: opt_r.right - s(8),
+                                bottom: opt_r.bottom,
+                            },
+                            TextStyle::Small,
+                            p.text_muted,
+                            HAlign::Right,
+                            VAlign::Center,
+                            false,
+                            false,
+                        );
+                        let opt_hit = clamp_rect_y(opt_r, top, bottom);
+                        if opt_hit.bottom > opt_hit.top {
+                            layout.hits.push(HitRegion {
+                                rect: opt_hit,
+                                action: UiAction::ClickPollOption(idx, oi),
+                            });
+                        }
+                        oy += s(32);
+                    }
+                } else if m.is_location_card
+                    && let Some(loc) = &msg.location
+                {
+                    push_default_attachment_hit = false;
+                    cv.rounded_card(m_rect, p.quote_bg, p.border, s(8) as f32);
+                    cv.fill_rect(
+                        RECT {
+                            left: m_rect.left,
+                            top: m_rect.top + s(4),
+                            right: m_rect.left + s(3),
+                            bottom: m_rect.bottom - s(4),
+                        },
+                        p.accent,
+                    );
+                    let title = if !loc.name.is_empty() {
+                        loc.name.as_str()
+                    } else {
+                        "Lokasi Dibagikan"
+                    };
+                    cv.draw_text(
+                        &format!("📍 {title}"),
+                        RECT {
+                            left: m_rect.left + s(10),
+                            top: m_rect.top + s(4),
+                            right: m_rect.right - s(8),
+                            bottom: m_rect.top + s(23),
+                        },
+                        TextStyle::Semibold,
+                        p.text,
+                        HAlign::Left,
+                        VAlign::Center,
+                        false,
+                        true,
+                    );
+                    let sub = if !loc.address.is_empty() {
+                        loc.address.clone()
+                    } else {
+                        format!("{:.5}, {:.5}", loc.lat, loc.lon)
+                    };
+                    cv.draw_text(
+                        &sub,
+                        RECT {
+                            left: m_rect.left + s(10),
+                            top: m_rect.top + s(22),
+                            right: m_rect.right - s(8),
+                            bottom: m_rect.top + s(40),
+                        },
+                        TextStyle::Small,
+                        p.text_muted,
+                        HAlign::Left,
+                        VAlign::Center,
+                        false,
+                        true,
+                    );
+                    cv.draw_text(
+                        "Buka di Google Maps ↗",
+                        RECT {
+                            left: m_rect.left + s(10),
+                            top: m_rect.top + s(40),
+                            right: m_rect.right - s(8),
+                            bottom: m_rect.bottom - s(3),
+                        },
+                        TextStyle::Small,
+                        p.accent,
+                        HAlign::Left,
+                        VAlign::Center,
+                        false,
+                        true,
+                    );
+                    let hit = clamp_rect_y(m_rect, top, bottom);
+                    if hit.bottom > hit.top {
+                        layout.hits.push(HitRegion {
+                            rect: hit,
+                            action: UiAction::ClickLocation(idx),
+                        });
+                    }
+                } else if m.is_contact_card
+                    && let Some(c) = &msg.contact
+                {
+                    push_default_attachment_hit = false;
+                    cv.rounded_card(m_rect, p.quote_bg, p.border, s(8) as f32);
+                    let av_sz = s(36);
+                    let av_r = RECT {
+                        left: m_rect.left + s(8),
+                        top: m_rect.top + (m_rect.bottom - m_rect.top - av_sz) / 2,
+                        right: m_rect.left + s(8) + av_sz,
+                        bottom: m_rect.top + (m_rect.bottom - m_rect.top + av_sz) / 2,
+                    };
+                    draw_contact_avatar(cv, None, &c.display_name, &c.display_name, av_r, None);
+                    let btn_w = s(68);
+                    let btn_h = s(24);
+                    let btn_r = RECT {
+                        left: m_rect.right - btn_w - s(8),
+                        top: m_rect.top + (m_rect.bottom - m_rect.top - btn_h) / 2,
+                        right: m_rect.right - s(8),
+                        bottom: m_rect.top + (m_rect.bottom - m_rect.top + btn_h) / 2,
+                    };
+                    let has_phone = !c.phone.is_empty();
+                    if has_phone {
+                        draw_button(
+                            cv,
+                            btn_r,
+                            "Chat",
+                            p.accent,
+                            p.accent_text,
+                            TextStyle::Small,
+                            s(6) as f32,
+                        );
+                    }
+                    let txt_r_right = if has_phone {
+                        btn_r.left - s(6)
+                    } else {
+                        m_rect.right - s(8)
+                    };
+                    cv.draw_text(
+                        &c.display_name,
+                        RECT {
+                            left: av_r.right + s(8),
+                            top: m_rect.top + s(9),
+                            right: txt_r_right,
+                            bottom: m_rect.top + s(29),
+                        },
+                        TextStyle::Semibold,
+                        p.text,
+                        HAlign::Left,
+                        VAlign::Center,
+                        false,
+                        true,
+                    );
+                    let ph_lbl = if has_phone {
+                        c.phone.as_str()
+                    } else {
+                        "Kartu kontak vCard"
+                    };
+                    cv.draw_text(
+                        ph_lbl,
+                        RECT {
+                            left: av_r.right + s(8),
+                            top: m_rect.top + s(30),
+                            right: txt_r_right,
+                            bottom: m_rect.bottom - s(8),
+                        },
+                        TextStyle::Small,
+                        p.text_muted,
+                        HAlign::Left,
+                        VAlign::Center,
+                        false,
+                        true,
+                    );
+                    if has_phone {
+                        let hit = clamp_rect_y(m_rect, top, bottom);
+                        if hit.bottom > hit.top {
+                            layout.hits.push(HitRegion {
+                                rect: hit,
+                                action: UiAction::ClickContactStartChat(idx),
+                            });
+                        }
+                    }
                 } else if m.is_sticker_preview
                     && let Some(sticker_path) = previewable_sticker_path(msg)
                 {
@@ -2339,12 +3102,14 @@ fn paint_messages(
                         true,
                     );
                 }
-                let hit = clamp_rect_y(m_rect, top, bottom);
-                if hit.bottom > hit.top {
-                    layout.hits.push(HitRegion {
-                        rect: hit,
-                        action: UiAction::ClickAttachment(idx),
-                    });
+                if push_default_attachment_hit {
+                    let hit = clamp_rect_y(m_rect, top, bottom);
+                    if hit.bottom > hit.top {
+                        layout.hits.push(HitRegion {
+                            rect: hit,
+                            action: UiAction::ClickAttachment(idx),
+                        });
+                    }
                 }
                 cy += m.media_h;
             }
@@ -2367,10 +3132,15 @@ fn paint_messages(
         }
 
         let time_str = format_short_time(msg.ts);
-        let meta_prefix = if msg.edited && !msg.deleted {
-            format!("diedit · {time_str}")
+        let star_prefix = if msg.starred && !msg.deleted {
+            "★ "
         } else {
-            time_str
+            ""
+        };
+        let meta_prefix = if msg.edited && !msg.deleted {
+            format!("{star_prefix}diedit · {time_str}")
+        } else {
+            format!("{star_prefix}{time_str}")
         };
         let ts_top = bubble_rect.bottom - s(19);
         let ts_bot = bubble_rect.bottom - s(4);
@@ -2522,21 +3292,40 @@ fn measure_bubble(
             total_h,
             bubble_w,
             sender_h,
+            fwd_h: 0,
             quote_h: 0,
             media_h: 0,
             is_photo_preview: false,
             is_sticker_preview: false,
+            is_voice_player: false,
+            is_poll_card: false,
+            is_location_card: false,
+            is_contact_card: false,
             body_h,
             react_h: 0,
             rich: RichText::default(),
         };
     }
 
+    let fwd_h = if msg.forwarded { s(17) } else { 0 };
     let quote_h = if msg.quote.is_some() { s(40) } else { 0 };
     let is_sticker_preview = previewable_sticker_path(msg).is_some();
     let is_photo_preview = previewable_image_path(msg).is_some();
+    let is_voice_player = !msg.view_once && msg.kind == MessageKind::Audio;
+    let is_poll_card = !msg.view_once && msg.kind == MessageKind::Poll && msg.poll.is_some();
+    let is_location_card =
+        !msg.view_once && msg.kind == MessageKind::Location && msg.location.is_some();
+    let is_contact_card =
+        !msg.view_once && msg.kind == MessageKind::Contact && msg.contact.is_some();
     let media_h = if msg.view_once {
         s(48)
+    } else if is_voice_player {
+        s(52)
+    } else if is_poll_card {
+        let opt_cnt = msg.poll.as_ref().map(|p| p.options.len().min(12)).unwrap_or(0) as i32;
+        s(42) + opt_cnt * s(32) + s(4)
+    } else if is_location_card || is_contact_card {
+        s(64)
     } else if is_sticker_preview {
         s(138)
     } else if is_photo_preview {
@@ -2547,7 +3336,7 @@ fn measure_bubble(
         0
     };
 
-    let rich = if msg.view_once {
+    let rich = if msg.view_once || is_poll_card || is_location_card || is_contact_card {
         RichText::default()
     } else {
         parse_whatsapp_text(&msg.body)
@@ -2559,14 +3348,20 @@ fn measure_bubble(
         (w, h.max(s(19)))
     };
 
-    let min_w = if is_sticker_preview {
+    let min_w = if is_poll_card {
+        s(272)
+    } else if is_voice_player {
+        s(264)
+    } else if is_location_card || is_contact_card {
+        s(256)
+    } else if is_sticker_preview {
         s(156)
     } else if is_photo_preview {
         s(248)
     } else if msg.view_once || media_h > 0 || quote_h > 0 {
         s(236)
-    } else if msg.edited {
-        s(132)
+    } else if msg.edited || msg.starred {
+        s(136)
     } else {
         s(102)
     };
@@ -2576,16 +3371,21 @@ fn measure_bubble(
         .min(max_bubble_w);
     let react_h = if msg.reactions.is_empty() { 0 } else { s(21) };
     let ts_h = s(21);
-    let total_h = s(10) + sender_h + quote_h + media_h + body_h + ts_h + react_h;
+    let total_h = s(10) + sender_h + fwd_h + quote_h + media_h + body_h + ts_h + react_h;
 
     MeasuredBubble {
         total_h,
         bubble_w,
         sender_h,
+        fwd_h,
         quote_h,
         media_h,
         is_photo_preview,
         is_sticker_preview,
+        is_voice_player,
+        is_poll_card,
+        is_location_card,
+        is_contact_card,
         body_h,
         react_h,
         rich,
@@ -2953,6 +3753,1024 @@ fn paint_mention_popup(
     }
 }
 
+fn draw_contact_avatar(
+    cv: &mut FrameCanvas<'_>,
+    avatar_path: Option<&Path>,
+    name: &str,
+    seed: &str,
+    rect: RECT,
+    ring_color: Option<COLORREF>,
+) {
+    if let Some(p) = avatar_path
+        && p.is_file()
+    {
+        if let Some(rc) = ring_color {
+            cv.draw_circle(
+                RECT {
+                    left: rect.left - 2,
+                    top: rect.top - 2,
+                    right: rect.right + 2,
+                    bottom: rect.bottom + 2,
+                },
+                rc,
+                rc,
+            );
+        }
+        if cv.draw_avatar(p, rect) {
+            return;
+        }
+    }
+    const AVATAR_BG: [COLORREF; 7] = [
+        rgb(0, 128, 105),
+        rgb(43, 108, 176),
+        rgb(124, 58, 237),
+        rgb(192, 86, 33),
+        rgb(184, 50, 128),
+        rgb(14, 116, 144),
+        rgb(71, 85, 105),
+    ];
+    let hash = seed
+        .bytes()
+        .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(u32::from(b)));
+    let fill = AVATAR_BG[(hash as usize) % AVATAR_BG.len()];
+    let border = ring_color.unwrap_or(fill);
+    cv.draw_circle(rect, fill, border);
+    let initials = name_initials(name);
+    cv.draw_text(
+        &initials,
+        rect,
+        TextStyle::Semibold,
+        rgb(255, 255, 255),
+        HAlign::Center,
+        VAlign::Center,
+        false,
+        false,
+    );
+}
+
+fn paint_emoji_sticker_picker(
+    cv: &mut FrameCanvas<'_>,
+    st: &PaintState<'_>,
+    layout: &mut FrameLayout,
+    pane_x: i32,
+    chat_pane_w: i32,
+    anchor_bottom: i32,
+) {
+    let s = |v: i32| scale(v, st.dpi);
+    let p = st.palette;
+    let pop_w = s(292).min((chat_pane_w - s(20)).max(s(200)));
+    let pop_h = s(292).min((anchor_bottom - s(56)).max(s(180)));
+    let left = pane_x + s(10);
+    let top = (anchor_bottom - pop_h - s(6)).max(s(54));
+    let pop_rect = RECT {
+        left,
+        top,
+        right: left + pop_w,
+        bottom: top + pop_h,
+    };
+    layout.picker_rect = pop_rect;
+    cv.rounded_card(pop_rect, p.sidebar_bg, p.accent, s(8) as f32);
+
+    let bar_h = s(34);
+    let close_r = RECT {
+        left: pop_rect.right - s(30),
+        top: pop_rect.top + s(5),
+        right: pop_rect.right - s(6),
+        bottom: pop_rect.top + bar_h - s(5),
+    };
+    draw_button(
+        cv,
+        close_r,
+        "×",
+        p.input_bg,
+        p.text_muted,
+        TextStyle::Semibold,
+        s(5) as f32,
+    );
+    layout.hits.push(HitRegion {
+        rect: close_r,
+        action: UiAction::ClickClosePicker,
+    });
+
+    if st.picker_for_reaction {
+        cv.draw_text(
+            "Pilih Emoji Reaksi Bebas",
+            RECT {
+                left: pop_rect.left + s(10),
+                top: pop_rect.top,
+                right: close_r.left - s(6),
+                bottom: pop_rect.top + bar_h,
+            },
+            TextStyle::Semibold,
+            p.accent,
+            HAlign::Left,
+            VAlign::Center,
+            false,
+            true,
+        );
+    } else {
+        let tabs = [("☺ Emoji", PickerTab::Emoji), ("★ Stiker", PickerTab::Stickers)];
+        let tab_w = ((close_r.left - pop_rect.left - s(18)) / 2).max(s(64));
+        for (i, (lbl, tab)) in tabs.iter().enumerate() {
+            let x = pop_rect.left + s(8) + (i as i32) * (tab_w + s(4));
+            let r = RECT {
+                left: x,
+                top: pop_rect.top + s(5),
+                right: x + tab_w,
+                bottom: pop_rect.top + bar_h - s(5),
+            };
+            let active = st.picker_tab == *tab;
+            draw_button(
+                cv,
+                r,
+                lbl,
+                if active { p.accent } else { p.input_bg },
+                if active { p.accent_text } else { p.text_muted },
+                TextStyle::Small,
+                s(6) as f32,
+            );
+            layout.hits.push(HitRegion {
+                rect: r,
+                action: UiAction::SelectPickerTab(*tab),
+            });
+        }
+    }
+    cv.hline(pop_rect.left + 1, pop_rect.right - 1, pop_rect.top + bar_h, p.border);
+
+    let body = RECT {
+        left: pop_rect.left + s(8),
+        top: pop_rect.top + bar_h + s(6),
+        right: pop_rect.right - s(8),
+        bottom: pop_rect.bottom - s(8),
+    };
+    cv.push_clip(body);
+    if st.picker_for_reaction || st.picker_tab == PickerTab::Emoji {
+        let cols = 8i32;
+        let rows = 8i32;
+        let cell_w = ((body.right - body.left) / cols).max(s(22));
+        let cell_h = ((body.bottom - body.top) / rows).max(s(24));
+        for (i, emoji) in PICKER_EMOJIS.iter().enumerate() {
+            let c = (i as i32) % cols;
+            let r = (i as i32) / cols;
+            let cell = RECT {
+                left: body.left + c * cell_w,
+                top: body.top + r * cell_h,
+                right: body.left + (c + 1) * cell_w,
+                bottom: body.top + (r + 1) * cell_h,
+            };
+            cv.draw_text(
+                emoji,
+                cell,
+                TextStyle::Bold,
+                p.text,
+                HAlign::Center,
+                VAlign::Center,
+                false,
+                false,
+            );
+            layout.hits.push(HitRegion {
+                rect: cell,
+                action: UiAction::PickEmoji(i),
+            });
+        }
+    } else if st.fav_stickers.is_empty() {
+        cv.draw_text(
+            "Belum ada stiker favorit.\n\nKlik kanan stiker di chat →\n\"Simpan ke Stiker Favorit\" untuk mengirim ulang kapan saja.",
+            RECT {
+                left: body.left + s(6),
+                top: body.top + s(24),
+                right: body.right - s(6),
+                bottom: body.bottom - s(6),
+            },
+            TextStyle::Small,
+            p.text_muted,
+            HAlign::Center,
+            VAlign::Top,
+            true,
+            false,
+        );
+    } else {
+        let cols = 4i32;
+        let gap = s(6);
+        let tile = (((body.right - body.left) - gap * (cols - 1)) / cols).max(s(44));
+        for (i, stkr) in st.fav_stickers.iter().take(12).enumerate() {
+            let c = (i as i32) % cols;
+            let r = (i as i32) / cols;
+            let tr = RECT {
+                left: body.left + c * (tile + gap),
+                top: body.top + r * (tile + gap),
+                right: body.left + c * (tile + gap) + tile,
+                bottom: body.top + r * (tile + gap) + tile,
+            };
+            if tr.top >= body.bottom {
+                break;
+            }
+            cv.rounded_card(tr, p.input_bg, p.border, s(6) as f32);
+            let inner = RECT {
+                left: tr.left + s(3),
+                top: tr.top + s(3),
+                right: tr.right - s(3),
+                bottom: tr.bottom - s(3),
+            };
+            if !cv.draw_thumbnail(&stkr.path, inner, s(96) as u32, s(96) as u32) {
+                cv.draw_text(
+                    "★",
+                    inner,
+                    TextStyle::Bold,
+                    p.accent,
+                    HAlign::Center,
+                    VAlign::Center,
+                    false,
+                    false,
+                );
+            }
+            let hit = clamp_rect_y(tr, body.top, body.bottom);
+            if hit.bottom > hit.top {
+                layout.hits.push(HitRegion {
+                    rect: hit,
+                    action: UiAction::PickFavSticker(i),
+                });
+                layout.fav_sticker_hits.push(FavStickerHit { rect: hit, idx: i });
+            }
+        }
+        cv.draw_text(
+            "Klik untuk kirim · Klik kanan untuk hapus",
+            RECT {
+                left: body.left,
+                top: body.bottom - s(16),
+                right: body.right,
+                bottom: body.bottom,
+            },
+            TextStyle::Small,
+            p.text_muted,
+            HAlign::Center,
+            VAlign::Center,
+            false,
+            true,
+        );
+    }
+    cv.pop_clip();
+}
+
+fn paint_info_panel(
+    cv: &mut FrameCanvas<'_>,
+    st: &PaintState<'_>,
+    layout: &mut FrameLayout,
+    rect: RECT,
+) {
+    let s = |v: i32| scale(v, st.dpi);
+    let p = st.palette;
+    cv.fill_rect(rect, p.sidebar_bg);
+
+    let top_h = s(36);
+    let active_jid = st
+        .chat_info
+        .map(|i| i.chat_jid.as_str())
+        .or(st.active_chat)
+        .unwrap_or("");
+    let summary = st.chats.iter().find(|c| c.jid == active_jid);
+    let is_group = summary.is_some_and(|c| c.is_group) || active_jid.ends_with("@g.us");
+    let chat_name = summary.map(|c| c.name.as_str()).unwrap_or(active_jid);
+    let avatar_path = summary.and_then(|c| c.avatar_path.as_deref());
+    let ephemeral_secs = summary.map(|c| c.ephemeral_secs).unwrap_or(0);
+    let pinned = summary.is_some_and(|c| c.pinned);
+    let muted = summary.is_some_and(|c| c.muted);
+    let archived = summary.is_some_and(|c| c.archived);
+
+    cv.draw_text(
+        if is_group { "Info Grup" } else { "Info Kontak" },
+        RECT {
+            left: rect.left + s(12),
+            top: rect.top,
+            right: rect.right - s(36),
+            bottom: rect.top + top_h,
+        },
+        TextStyle::Semibold,
+        p.text,
+        HAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+    let close_r = RECT {
+        left: rect.right - s(32),
+        top: rect.top + s(6),
+        right: rect.right - s(8),
+        bottom: rect.top + top_h - s(6),
+    };
+    draw_button(
+        cv,
+        close_r,
+        "×",
+        p.input_bg,
+        p.text_muted,
+        TextStyle::Semibold,
+        s(5) as f32,
+    );
+    layout.hits.push(HitRegion {
+        rect: close_r,
+        action: UiAction::ClickCloseChatInfo,
+    });
+    cv.hline(rect.left, rect.right, rect.top + top_h, p.border);
+
+    let body = RECT {
+        left: rect.left,
+        top: rect.top + top_h + 1,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+    let view_h = (body.bottom - body.top).max(1);
+    let pad = s(12);
+    let inner_w = (body.right - body.left - pad * 2).max(s(120));
+
+    let Some(info) = st.chat_info else {
+        layout.max_info_scroll = 0;
+        cv.draw_text(
+            "Memuat info percakapan...",
+            RECT {
+                left: body.left + pad,
+                top: body.top + s(20),
+                right: body.right - pad,
+                bottom: body.top + s(48),
+            },
+            TextStyle::Small,
+            p.text_muted,
+            HAlign::Left,
+            VAlign::Top,
+            false,
+            true,
+        );
+        return;
+    };
+
+    // Estimate scrollable content height first
+    let desc_h = if info.description.is_empty() {
+        0
+    } else {
+        let (_, h) = cv.measure_text(&info.description, TextStyle::Small, inner_w - s(16), true);
+        h + s(32)
+    };
+    let member_section_h = if is_group {
+        s(36) + s(24) + (info.members.len() as i32) * s(36) + s(12)
+    } else {
+        0
+    };
+    let total_h = s(124) + desc_h + s(74) + s(84) + member_section_h + s(16);
+    layout.max_info_scroll = (total_h - view_h).max(0);
+    let scroll = st.info_scroll.clamp(0, layout.max_info_scroll);
+
+    cv.push_clip(body);
+    let mut y = body.top + s(14) - scroll;
+
+    // Centered 64x64 circular avatar + name + JID/count
+    let av_sz = s(64);
+    let av_r = RECT {
+        left: body.left + (body.right - body.left - av_sz) / 2,
+        top: y,
+        right: body.left + (body.right - body.left + av_sz) / 2,
+        bottom: y + av_sz,
+    };
+    draw_contact_avatar(cv, avatar_path, chat_name, active_jid, av_r, Some(p.accent));
+    y += av_sz + s(8);
+    cv.draw_text(
+        chat_name,
+        RECT {
+            left: body.left + pad,
+            top: y,
+            right: body.right - pad,
+            bottom: y + s(22),
+        },
+        TextStyle::Bold,
+        p.text,
+        HAlign::Center,
+        VAlign::Center,
+        false,
+        true,
+    );
+    y += s(22);
+    let member_count = info
+        .participant_count
+        .unwrap_or(info.members.len() as u32);
+    let sub = if is_group {
+        format!("Grup · {member_count} anggota")
+    } else {
+        short_jid(active_jid)
+    };
+    cv.draw_text(
+        &sub,
+        RECT {
+            left: body.left + pad,
+            top: y,
+            right: body.right - pad,
+            bottom: y + s(18),
+        },
+        TextStyle::Small,
+        p.text_muted,
+        HAlign::Center,
+        VAlign::Center,
+        false,
+        true,
+    );
+    y += s(24);
+
+    // Optional group description card
+    if !info.description.is_empty() {
+        let (_, dh) = cv.measure_text(&info.description, TextStyle::Small, inner_w - s(16), true);
+        let card = RECT {
+            left: body.left + pad,
+            top: y,
+            right: body.right - pad,
+            bottom: y + dh + s(26),
+        };
+        cv.rounded_card(card, p.quote_bg, p.border, s(6) as f32);
+        cv.draw_text(
+            "Deskripsi",
+            RECT {
+                left: card.left + s(8),
+                top: card.top + s(4),
+                right: card.right - s(8),
+                bottom: card.top + s(20),
+            },
+            TextStyle::Small,
+            p.accent,
+            HAlign::Left,
+            VAlign::Center,
+            false,
+            true,
+        );
+        cv.draw_text(
+            &info.description,
+            RECT {
+                left: card.left + s(8),
+                top: card.top + s(20),
+                right: card.right - s(8),
+                bottom: card.bottom - s(4),
+            },
+            TextStyle::Small,
+            p.text,
+            HAlign::Left,
+            VAlign::Top,
+            true,
+            false,
+        );
+        y = card.bottom + s(10);
+    }
+
+    // Disappearing Message Timer selector
+    cv.draw_text(
+        &format!(
+            "⏱ Pesan Sementara: {}",
+            if ephemeral_secs == 0 {
+                "Mati".to_owned()
+            } else {
+                format_ephemeral_duration(ephemeral_secs)
+            }
+        ),
+        RECT {
+            left: body.left + pad,
+            top: y,
+            right: body.right - pad,
+            bottom: y + s(20),
+        },
+        TextStyle::Semibold,
+        p.text,
+        HAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+    y += s(24);
+    let timers = [
+        ("Mati", 0u32),
+        ("24 jam", 86_400),
+        ("7 hari", 604_800),
+        ("90 hari", 7_776_000),
+    ];
+    let t_gap = s(4);
+    let t_w = (inner_w - t_gap * 3) / 4;
+    let t_h = s(26);
+    for (i, (lbl, secs)) in timers.iter().enumerate() {
+        let tx = body.left + pad + (i as i32) * (t_w + t_gap);
+        let tr = RECT {
+            left: tx,
+            top: y,
+            right: if i == 3 { body.right - pad } else { tx + t_w },
+            bottom: y + t_h,
+        };
+        let active = ephemeral_secs == *secs;
+        draw_button(
+            cv,
+            tr,
+            lbl,
+            if active { p.accent } else { p.input_bg },
+            if active { p.accent_text } else { p.text },
+            TextStyle::Small,
+            s(6) as f32,
+        );
+        let hit = clamp_rect_y(tr, body.top, body.bottom);
+        if hit.bottom > hit.top {
+            layout.hits.push(HitRegion {
+                rect: hit,
+                action: UiAction::SetChatTimer(*secs),
+            });
+        }
+    }
+    y += t_h + s(14);
+
+    // Quick chat actions (2x2 grid)
+    let act_gap = s(6);
+    let act_w = (inner_w - act_gap) / 2;
+    let act_h = s(28);
+    let actions = [
+        (
+            if pinned { "Lepas Pin" } else { "📌 Sematkan" },
+            UiAction::ClickInfoPin,
+            pinned,
+        ),
+        (
+            if muted { "🔊 Bunyikan" } else { "🔇 Bisukan" },
+            UiAction::ClickInfoMute,
+            muted,
+        ),
+        (
+            if archived { "Batal Arsip" } else { "Arsipkan" },
+            UiAction::ClickInfoArchive,
+            archived,
+        ),
+        ("🖼 Buka Galeri", UiAction::ClickInfoOpenGallery, false),
+    ];
+    for (i, (lbl, act, active)) in actions.iter().enumerate() {
+        let col = (i as i32) % 2;
+        let row = (i as i32) / 2;
+        let ax = body.left + pad + col * (act_w + act_gap);
+        let ay = y + row * (act_h + act_gap);
+        let ar = RECT {
+            left: ax,
+            top: ay,
+            right: if col == 1 { body.right - pad } else { ax + act_w },
+            bottom: ay + act_h,
+        };
+        draw_button(
+            cv,
+            ar,
+            lbl,
+            if *active { p.accent } else { p.input_bg },
+            if *active { p.accent_text } else { p.text },
+            TextStyle::Small,
+            s(6) as f32,
+        );
+        let hit = clamp_rect_y(ar, body.top, body.bottom);
+        if hit.bottom > hit.top {
+            layout.hits.push(HitRegion {
+                rect: hit,
+                action: *act,
+            });
+        }
+    }
+    y += act_h * 2 + act_gap + s(14);
+
+    // Group Invite Link & Member list
+    if is_group {
+        let inv_r = RECT {
+            left: body.left + pad,
+            top: y,
+            right: body.right - pad,
+            bottom: y + s(30),
+        };
+        cv.rounded_card(inv_r, p.quote_bg, p.accent, s(6) as f32);
+        cv.draw_text(
+            "🔗 Salin Link Undangan Grup",
+            inv_r,
+            TextStyle::Small,
+            p.accent,
+            HAlign::Center,
+            VAlign::Center,
+            false,
+            true,
+        );
+        let hit = clamp_rect_y(inv_r, body.top, body.bottom);
+        if hit.bottom > hit.top {
+            layout.hits.push(HitRegion {
+                rect: hit,
+                action: UiAction::ClickCopyInviteLink,
+            });
+        }
+        y = inv_r.bottom + s(12);
+
+        cv.draw_text(
+            &format!("Anggota Grup ({})", info.members.len()),
+            RECT {
+                left: body.left + pad,
+                top: y,
+                right: body.right - pad,
+                bottom: y + s(20),
+            },
+            TextStyle::Semibold,
+            p.text,
+            HAlign::Left,
+            VAlign::Center,
+            false,
+            true,
+        );
+        y += s(24);
+        for m in &info.members {
+            let row_h = s(36);
+            if y + row_h > body.top && y < body.bottom {
+                let mav = RECT {
+                    left: body.left + pad,
+                    top: y + s(5),
+                    right: body.left + pad + s(26),
+                    bottom: y + s(31),
+                };
+                draw_contact_avatar(cv, None, &m.display_name, &m.jid, mav, None);
+                let admin_w = if m.is_admin { s(44) } else { 0 };
+                if m.is_admin {
+                    let ar = RECT {
+                        left: body.right - pad - admin_w,
+                        top: y + s(9),
+                        right: body.right - pad,
+                        bottom: y + s(27),
+                    };
+                    cv.rounded_card(ar, p.quote_bg, p.accent, s(8) as f32);
+                    cv.draw_text(
+                        "Admin",
+                        ar,
+                        TextStyle::Small,
+                        p.accent,
+                        HAlign::Center,
+                        VAlign::Center,
+                        false,
+                        false,
+                    );
+                }
+                let tr = body.right - pad - admin_w - if m.is_admin { s(6) } else { 0 };
+                cv.draw_text(
+                    &m.display_name,
+                    RECT {
+                        left: mav.right + s(8),
+                        top: y + s(2),
+                        right: tr,
+                        bottom: y + s(19),
+                    },
+                    TextStyle::Semibold,
+                    p.text,
+                    HAlign::Left,
+                    VAlign::Center,
+                    false,
+                    true,
+                );
+                cv.draw_text(
+                    &format!("+{}", m.user_tag),
+                    RECT {
+                        left: mav.right + s(8),
+                        top: y + s(18),
+                        right: tr,
+                        bottom: y + row_h - s(2),
+                    },
+                    TextStyle::Small,
+                    p.text_muted,
+                    HAlign::Left,
+                    VAlign::Center,
+                    false,
+                    true,
+                );
+            }
+            y += row_h;
+        }
+    }
+    cv.pop_clip();
+}
+
+fn paint_forward_modal(
+    cv: &mut FrameCanvas<'_>,
+    st: &PaintState<'_>,
+    layout: &mut FrameLayout,
+) {
+    // Capture all input while modal is open so background elements cannot be clicked.
+    layout.hits.clear();
+    layout.links.clear();
+    layout.bubbles.clear();
+    layout.chat_rows.clear();
+    layout.fav_sticker_hits.clear();
+
+    let s = |v: i32| scale(v, st.dpi);
+    let p = st.palette;
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: st.width,
+        bottom: st.height,
+    };
+    cv.fill_rect_alpha(full, rgb(8, 12, 16), 0.62);
+
+    let mw = s(360).min((st.width - s(40)).max(s(240)));
+    let mh = s(420).min((st.height - s(48)).max(s(240)));
+    let mx = (st.width - mw) / 2;
+    let my = (st.height - mh) / 2;
+    let card = RECT {
+        left: mx,
+        top: my,
+        right: mx + mw,
+        bottom: my + mh,
+    };
+    layout.forward_rect = card;
+    // Backdrop outside the modal card closes it cleanly without catching clicks on card padding.
+    for strip in [
+        RECT { left: 0, top: 0, right: st.width, bottom: card.top },
+        RECT { left: 0, top: card.bottom, right: st.width, bottom: st.height },
+        RECT { left: 0, top: card.top, right: card.left, bottom: card.bottom },
+        RECT { left: card.right, top: card.top, right: st.width, bottom: card.bottom },
+    ] {
+        if strip.right > strip.left && strip.bottom > strip.top {
+            layout.hits.push(HitRegion {
+                rect: strip,
+                action: UiAction::ClickCloseForwardModal,
+            });
+        }
+    }
+    cv.rounded_card(card, p.sidebar_bg, p.accent, s(10) as f32);
+
+    let top_h = s(40);
+    cv.draw_text(
+        "↪ Teruskan Pesan ke...",
+        RECT {
+            left: card.left + s(14),
+            top: card.top,
+            right: card.right - s(40),
+            bottom: card.top + top_h,
+        },
+        TextStyle::Bold,
+        p.text,
+        HAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+    let close_r = RECT {
+        left: card.right - s(34),
+        top: card.top + s(7),
+        right: card.right - s(8),
+        bottom: card.top + top_h - s(7),
+    };
+    draw_button(
+        cv,
+        close_r,
+        "×",
+        p.input_bg,
+        p.text_muted,
+        TextStyle::Semibold,
+        s(6) as f32,
+    );
+    layout.hits.push(HitRegion {
+        rect: close_r,
+        action: UiAction::ClickCloseForwardModal,
+    });
+
+    let prev_h = s(30);
+    let prev_r = RECT {
+        left: card.left + s(10),
+        top: card.top + top_h,
+        right: card.right - s(10),
+        bottom: card.top + top_h + prev_h,
+    };
+    cv.rounded_card(prev_r, p.quote_bg, p.border, s(6) as f32);
+    cv.draw_text(
+        st.forward_preview,
+        RECT {
+            left: prev_r.left + s(8),
+            top: prev_r.top,
+            right: prev_r.right - s(8),
+            bottom: prev_r.bottom,
+        },
+        TextStyle::Small,
+        p.text_muted,
+        HAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+
+    let list_r = RECT {
+        left: card.left + s(6),
+        top: prev_r.bottom + s(8),
+        right: card.right - s(6),
+        bottom: card.bottom - s(8),
+    };
+    let row_h = s(48);
+    let total_h = (st.chats.len() as i32) * row_h;
+    let view_h = (list_r.bottom - list_r.top).max(1);
+    layout.max_forward_scroll = (total_h - view_h).max(0);
+    let scroll = st.forward_scroll.clamp(0, layout.max_forward_scroll);
+
+    cv.push_clip(list_r);
+    for (idx, chat) in st.chats.iter().enumerate() {
+        let y = list_r.top + (idx as i32) * row_h - scroll;
+        if y + row_h <= list_r.top || y >= list_r.bottom {
+            continue;
+        }
+        let rr = RECT {
+            left: list_r.left + s(4),
+            top: y + s(2),
+            right: list_r.right - s(4),
+            bottom: y + row_h - s(2),
+        };
+        let av_sz = s(32);
+        let av = RECT {
+            left: rr.left + s(6),
+            top: rr.top + (rr.bottom - rr.top - av_sz) / 2,
+            right: rr.left + s(6) + av_sz,
+            bottom: rr.top + (rr.bottom - rr.top + av_sz) / 2,
+        };
+        draw_contact_avatar(
+            cv,
+            chat.avatar_path.as_deref(),
+            &chat.name,
+            &chat.jid,
+            av,
+            None,
+        );
+        let lbl = if chat.is_group {
+            format!("[G] {}", chat.name)
+        } else {
+            chat.name.clone()
+        };
+        cv.draw_text(
+            &lbl,
+            RECT {
+                left: av.right + s(10),
+                top: rr.top,
+                right: rr.right - s(56),
+                bottom: rr.bottom,
+            },
+            TextStyle::Semibold,
+            p.text,
+            HAlign::Left,
+            VAlign::Center,
+            false,
+            true,
+        );
+        cv.draw_text(
+            "Kirim →",
+            RECT {
+                left: rr.right - s(54),
+                top: rr.top,
+                right: rr.right - s(8),
+                bottom: rr.bottom,
+            },
+            TextStyle::Small,
+            p.accent,
+            HAlign::Right,
+            VAlign::Center,
+            false,
+            false,
+        );
+        cv.hline(av.right + s(10), rr.right - s(6), y + row_h - 1, p.border);
+        let hit = clamp_rect_y(rr, list_r.top, list_r.bottom);
+        if hit.bottom > hit.top {
+            layout.hits.push(HitRegion {
+                rect: hit,
+                action: UiAction::ClickForwardTarget(idx),
+            });
+        }
+    }
+    cv.pop_clip();
+}
+
+fn paint_lightbox_overlay(
+    cv: &mut FrameCanvas<'_>,
+    st: &PaintState<'_>,
+    layout: &mut FrameLayout,
+    path: &Path,
+) {
+    // Capture all hits while Lightbox is open so background UI stays untouched.
+    layout.hits.clear();
+    layout.links.clear();
+    layout.bubbles.clear();
+    layout.chat_rows.clear();
+    layout.fav_sticker_hits.clear();
+
+    let s = |v: i32| scale(v, st.dpi);
+    let p = st.palette;
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: st.width,
+        bottom: st.height,
+    };
+    cv.fill_rect_alpha(full, rgb(8, 10, 14), 0.92);
+
+    let bar_h = s(48);
+    let bar_r = RECT {
+        left: 0,
+        top: 0,
+        right: st.width,
+        bottom: bar_h,
+    };
+    cv.fill_rect_alpha(bar_r, rgb(16, 22, 28), 0.95);
+    cv.hline(0, st.width, bar_h, rgb(42, 54, 64));
+
+    let viewport = RECT {
+        left: s(16),
+        top: bar_h + s(12),
+        right: st.width - s(16),
+        bottom: st.height - s(34),
+    };
+    layout.lightbox_viewport = viewport;
+    let dims = cv.draw_lightbox_image(
+        path,
+        viewport,
+        st.lightbox_zoom,
+        st.lightbox_pan.0,
+        st.lightbox_pan.1,
+    );
+    if dims.is_none() {
+        cv.draw_text(
+            "Gagal memuat pratinjau gambar.",
+            viewport,
+            TextStyle::Regular,
+            rgb(235, 240, 245),
+            HAlign::Center,
+            VAlign::Center,
+            false,
+            false,
+        );
+    }
+
+    // Toolbar buttons (right-to-left)
+    let btn_h = s(28);
+    let btn_y = (bar_h - btn_h) / 2;
+    let btn_bg = rgb(34, 44, 54);
+    let btn_fg = rgb(238, 242, 246);
+    let mut rx = st.width - s(12);
+
+    let buttons: [(&str, i32, COLORREF, COLORREF, UiAction); 7] = [
+        ("×", s(30), rgb(180, 56, 56), rgb(255, 255, 255), UiAction::ClickCloseLightbox),
+        ("Photos", s(58), btn_bg, btn_fg, UiAction::ClickLightboxOpenExternal),
+        ("Simpan...", s(72), btn_bg, btn_fg, UiAction::ClickLightboxSave),
+        ("Salin Gambar", s(94), p.accent, p.accent_text, UiAction::ClickLightboxCopy),
+        ("+", s(28), btn_bg, btn_fg, UiAction::ClickLightboxZoomIn),
+        ("100%", s(48), btn_bg, btn_fg, UiAction::ClickLightboxZoomReset),
+        ("-", s(28), btn_bg, btn_fg, UiAction::ClickLightboxZoomOut),
+    ];
+    let zoom_label = format!("{}%", st.lightbox_zoom);
+    for (lbl, w, bg, fg, act) in buttons {
+        let r = RECT {
+            left: rx - w,
+            top: btn_y,
+            right: rx,
+            bottom: btn_y + btn_h,
+        };
+        let actual_lbl = if act == UiAction::ClickLightboxZoomReset {
+            zoom_label.as_str()
+        } else {
+            lbl
+        };
+        draw_button(cv, r, actual_lbl, bg, fg, TextStyle::Small, s(6) as f32);
+        layout.hits.push(HitRegion { rect: r, action: act });
+        rx = r.left - s(6);
+    }
+
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Foto");
+    let title = match dims {
+        Some((w, h)) => format!("🖼 {fname} · {w}×{h}"),
+        None => format!("🖼 {fname}"),
+    };
+    cv.draw_text(
+        &title,
+        RECT {
+            left: s(14),
+            top: 0,
+            right: rx - s(8),
+            bottom: bar_h,
+        },
+        TextStyle::Semibold,
+        rgb(238, 242, 246),
+        HAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+
+    cv.draw_text(
+        "Scroll untuk zoom · Seret untuk geser · Ctrl+C salin gambar · Esc tutup",
+        RECT {
+            left: s(16),
+            top: st.height - s(28),
+            right: st.width - s(16),
+            bottom: st.height - s(6),
+        },
+        TextStyle::Small,
+        rgb(168, 180, 192),
+        HAlign::Center,
+        VAlign::Center,
+        false,
+        true,
+    );
+}
+
 fn clamp_rect_y(r: RECT, top: i32, bottom: i32) -> RECT {
     RECT {
         left: r.left,
@@ -2993,7 +4811,7 @@ mod tests {
         assert_eq!(scale(100, 96), 100);
         assert_eq!(scale(100, 144), 150);
 
-        let main = compute_child_rects(980, 660, 96, false, true, false, false, false, false);
+        let main = compute_child_rects(980, 660, 96, false, true, false, false, false, false, false);
         let search = main.search_edit.unwrap();
         let composer = main.composer_edit.unwrap();
         assert!(main.phone_edit.is_none());
@@ -3001,14 +4819,18 @@ mod tests {
         assert!(composer.left > search.right);
         assert!(composer.right < 980 && composer.bottom < 660);
 
-        let with_gal = compute_child_rects(980, 660, 96, false, true, false, false, false, true);
+        let with_gal = compute_child_rects(980, 660, 96, false, true, false, false, false, true, false);
         assert!(with_gal.composer_edit.unwrap().right < composer.right);
 
-        let focus = compute_child_rects(980, 660, 96, false, true, true, true, false, false);
+        let focus = compute_child_rects(980, 660, 96, false, true, true, true, false, false, false);
         assert!(focus.search_edit.is_none());
         assert!(focus.inchat_edit.is_some());
 
-        let pair = compute_child_rects(980, 660, 96, true, false, false, false, false, false);
+        let modal = compute_child_rects(980, 660, 96, false, true, false, false, false, false, true);
+        assert!(modal.search_edit.is_none());
+        assert!(modal.composer_edit.is_none());
+
+        let pair = compute_child_rects(980, 660, 96, true, false, false, false, false, false, false);
         assert!(pair.search_edit.is_none());
         assert!(pair.composer_edit.is_none());
         let phone = pair.phone_edit.unwrap();
