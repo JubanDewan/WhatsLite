@@ -1,4 +1,4 @@
-# Builds WhatsLite-Setup-0.6.0.exe into zaplite\dist\ (per-user Windows GUI installer)
+# Builds WhatsLite-Setup-0.7.0.exe into zaplite\dist\ (per-user Windows GUI installer)
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -16,13 +16,13 @@ Push-Location $installerDir
 cargo build --release --bin whatslite-uninstall
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "[3/3] Mengompres payload & membangun WhatsLite-Setup-0.6.0.exe..."
+Write-Host "[3/3] Mengompres payload & membangun WhatsLite-Setup-0.7.0.exe..."
 cargo build --release --bin whatslite-setup --features embed-payload
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Pop-Location
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
-$outExe = Join-Path $distDir "WhatsLite-Setup-0.6.0.exe"
+$outExe = Join-Path $distDir "WhatsLite-Setup-0.7.0.exe"
 Copy-Item -Force (Join-Path $installerDir "target\release\whatslite-setup.exe") $outExe
 
 $info = Get-Item $outExe

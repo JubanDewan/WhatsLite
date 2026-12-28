@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::model::{
     AppearanceConfig, ChatFilter, ChatMessage, ChatSummary, ContactCardData, FavSticker,
     GalleryItem, GalleryTab, GroupMember, LocationData, MediaMeta, MessageKind, MessageStatus,
-    PollData, PollOptionData, Quote, ThemeMode, WallpaperKind, format_bytes,
+    NotifSoundKind, PollData, PollOptionData, Quote, ThemeMode, WallpaperKind, format_bytes,
     is_placeholder_phone_name, jid_user_tag, short_jid,
 };
 use crate::richtext::{SpanKind, parse_whatsapp_text};
@@ -1252,6 +1252,23 @@ impl Archive {
             .and_then(|s| s.parse::<u8>().ok())
             .map(|v| v.clamp(80, 150))
             .unwrap_or(100);
+        let notif_sound = self
+            .get_meta("ui_notif_sound")
+            .ok()
+            .flatten()
+            .map(|s| NotifSoundKind::parse(&s))
+            .unwrap_or_default();
+        let notif_wav_path = self
+            .get_meta("ui_notif_wav_path")
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let hide_notif_preview = self
+            .get_meta("ui_hide_notif_preview")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         AppearanceConfig {
             theme_mode,
             accent_rgb,
@@ -1259,6 +1276,9 @@ impl Archive {
             wallpaper_path,
             wallpaper_dim,
             font_zoom,
+            notif_sound,
+            notif_wav_path,
+            hide_notif_preview,
         }
     }
 
@@ -1278,6 +1298,17 @@ impl Archive {
         self.set_meta("ui_wallpaper_path", &wp_path)?;
         self.set_meta("ui_wallpaper_dim", &cfg.wallpaper_dim.to_string())?;
         self.set_meta("ui_font_zoom", &cfg.font_zoom.to_string())?;
+        self.set_meta("ui_notif_sound", cfg.notif_sound.as_str())?;
+        let wav_path = cfg
+            .notif_wav_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.set_meta("ui_notif_wav_path", &wav_path)?;
+        self.set_meta(
+            "ui_hide_notif_preview",
+            if cfg.hide_notif_preview { "1" } else { "0" },
+        )?;
         Ok(())
     }
 
@@ -2705,6 +2736,9 @@ mod tests {
             wallpaper_path: None,
             wallpaper_dim: 60,
             font_zoom: 115,
+            notif_sound: NotifSoundKind::System,
+            notif_wav_path: Some(PathBuf::from("ding.wav")),
+            hide_notif_preview: true,
         };
         db.save_appearance(&cfg).unwrap();
         assert_eq!(db.load_appearance(), cfg);

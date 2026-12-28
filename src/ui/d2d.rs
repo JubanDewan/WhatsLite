@@ -859,6 +859,38 @@ impl<'a> FrameCanvas<'a> {
         Some(dims)
     }
 
+    /// Draws an aspect-fitted photo inside `viewport` (sharing the single Lightbox bitmap slot)
+    /// and returns the exact rendered image `RECT` plus pixel dimensions `(w, h)` for Censor hit-mapping.
+    pub fn draw_fitted_photo(&mut self, path: &Path, viewport: RECT) -> Option<(RECT, u32, u32)> {
+        let vw = (viewport.right - viewport.left).max(1);
+        let vh = (viewport.bottom - viewport.top).max(1);
+        if !self.renderer.ensure_lightbox(path) {
+            return None;
+        }
+        let lb = self.renderer.lightbox.as_ref()?;
+        let (fit_w, fit_h) = wic::fit_dimensions(lb.width, lb.height, vw as u32, vh as u32);
+        let ox = viewport.left + (vw - fit_w as i32) / 2;
+        let oy = viewport.top + (vh - fit_h as i32) / 2;
+        let img_rect = RECT {
+            left: ox,
+            top: oy,
+            right: ox + fit_w as i32,
+            bottom: oy + fit_h as i32,
+        };
+        let dst = to_d2d_rect(img_rect);
+        let dims = (lb.width, lb.height);
+        unsafe {
+            self.renderer.rt.DrawBitmap(
+                &lb.bitmap,
+                Some(&dst),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        Some((img_rect, dims.0, dims.1))
+    }
+
     /// Draws Unicode text with native Windows full-color Segoe UI Emoji support.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text(

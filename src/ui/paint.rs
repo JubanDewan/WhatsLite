@@ -11,11 +11,11 @@ use windows_sys::Win32::Foundation::{COLORREF, RECT};
 use windows_sys::Win32::Graphics::Gdi::HDC;
 
 use crate::model::{
-    AppearanceConfig, ChatFilter, ChatInfoDetails, ChatMessage, ChatSummary, EditTarget,
-    FavSticker, GalleryItem, GalleryTab, GroupMember, LinkState, MessageKind, MessageStatus,
-    PendingFile, PickerTab, Quote, VoicePlaybackState, format_bytes, format_date_divider,
-    format_duration_ms, format_ephemeral_duration, format_short_time, local_day_key,
-    name_initials, short_jid,
+    AppearanceConfig, CensorKind, CensorRect, ChatFilter, ChatInfoDetails, ChatMessage,
+    ChatSummary, EditTarget, FavSticker, GalleryItem, GalleryTab, GroupMember, LinkState,
+    MessageKind, MessageStatus, PendingFile, PickerTab, Quote, VoicePlaybackState, format_bytes,
+    format_date_divider, format_duration_ms, format_ephemeral_duration, format_short_time,
+    local_day_key, name_initials, short_jid,
 };
 use crate::richtext::{RichText, parse_whatsapp_text};
 use crate::ui::d2d::{D2dRenderer, FrameCanvas, HAlign, TextStyle, VAlign};
@@ -99,6 +99,13 @@ pub enum UiAction {
     ClickLightboxSave,
     ClickLightboxOpenExternal,
     ClickCloseLightbox,
+    // v0.7.0 screenshot censor actions
+    ClickCensorPending(usize),
+    SetCensorKind(CensorKind),
+    ClickCensorUndo,
+    ClickCensorClear,
+    ClickCensorApply,
+    ClickCensorCancel,
 }
 
 #[derive(Clone, Copy)]
@@ -148,6 +155,7 @@ pub struct FrameLayout {
     pub picker_rect: RECT,
     pub forward_rect: RECT,
     pub lightbox_viewport: RECT,
+    pub censor_img_rect: RECT,
     pub max_chat_scroll: i32,
     pub max_msg_scroll: i32,
     pub max_gallery_scroll: i32,
@@ -208,6 +216,11 @@ pub struct PaintState<'a> {
     pub lightbox_path: Option<&'a Path>,
     pub lightbox_zoom: u16,
     pub lightbox_pan: (i32, i32),
+    // v0.7.0 screenshot censor state
+    pub censor_path: Option<&'a Path>,
+    pub censor_kind: CensorKind,
+    pub censor_rects: &'a [CensorRect],
+    pub censor_draft: Option<CensorRect>,
 }
 
 #[inline]
@@ -384,6 +397,7 @@ pub fn paint_window(
     layout.picker_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     layout.forward_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     layout.lightbox_viewport = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    layout.censor_img_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     layout.max_info_scroll = 0;
     layout.max_forward_scroll = 0;
     if st.width <= 0 || st.height <= 0 {
@@ -401,6 +415,9 @@ pub fn paint_window(
             }
             if let Some(lb_path) = st.lightbox_path {
                 paint_lightbox_overlay(cv, st, layout, lb_path);
+            }
+            if let Some(c_path) = st.censor_path {
+                paint_censor_overlay(cv, st, layout, c_path);
             }
         }
     });
@@ -1474,14 +1491,16 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             cv.hline(pane_x, chat_right, stage_rect.top, p.border);
 
             let mut left_x = pane_x + s(10);
-            if let Some(first_img) = st.pending_files.iter().find(|f| f.is_image) {
+            let first_img_idx = st.pending_files.iter().position(|f| f.is_image);
+            if let Some(img_idx) = first_img_idx {
+                let first_img = &st.pending_files[img_idx];
                 let thumb_r = RECT {
                     left: left_x,
                     top: stage_rect.top + s(7),
                     right: left_x + s(42),
                     bottom: stage_rect.bottom - s(7),
                 };
-                cv.rounded_card(thumb_r, p.input_bg, p.border, s(4) as f32);
+                cv.rounded_card(thumb_r, p.input_bg, p.accent, s(4) as f32);
                 let inner_thumb = RECT {
                     left: thumb_r.left + 1,
                     top: thumb_r.top + 1,
@@ -1489,6 +1508,10 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
                     bottom: thumb_r.bottom - 1,
                 };
                 let _ = cv.draw_thumbnail(&first_img.path, inner_thumb, s(64) as u32, s(64) as u32);
+                layout.hits.push(HitRegion {
+                    rect: thumb_r,
+                    action: UiAction::ClickCensorPending(img_idx),
+                });
                 left_x = thumb_r.right + s(10);
             }
 
@@ -1514,6 +1537,33 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
                 action: UiAction::ClickClearPending,
             });
 
+            let mut header_right = cancel_rect.left - s(6);
+            if let Some(img_idx) = first_img_idx {
+                let censor_w = s(92);
+                let censor_r = RECT {
+                    left: (cancel_rect.left - censor_w - s(8)).max(left_x + s(60)),
+                    top: stage_rect.top + s(4),
+                    right: cancel_rect.left - s(8),
+                    bottom: stage_rect.top + s(24),
+                };
+                if censor_r.right - censor_r.left >= s(64) {
+                    draw_button(
+                        cv,
+                        censor_r,
+                        "✏ Sensor Foto",
+                        p.accent,
+                        p.accent_text,
+                        TextStyle::Small,
+                        s(5) as f32,
+                    );
+                    layout.hits.push(HitRegion {
+                        rect: censor_r,
+                        action: UiAction::ClickCensorPending(img_idx),
+                    });
+                    header_right = censor_r.left - s(8);
+                }
+            }
+
             let total_size: u64 = st.pending_files.iter().map(|f| f.size).sum();
             let header_txt = format!(
                 "{} file siap dikirim ({}) — ketik caption lalu tekan Enter / Kirim",
@@ -1525,7 +1575,7 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
                 RECT {
                     left: left_x,
                     top: stage_rect.top + s(5),
-                    right: cancel_rect.left - s(6),
+                    right: header_right,
                     bottom: stage_rect.top + s(23),
                 },
                 TextStyle::Small,
@@ -4756,6 +4806,215 @@ fn paint_lightbox_overlay(
 
     cv.draw_text(
         "Scroll untuk zoom · Seret untuk geser · Ctrl+C salin gambar · Esc tutup",
+        RECT {
+            left: s(16),
+            top: st.height - s(28),
+            right: st.width - s(16),
+            bottom: st.height - s(6),
+        },
+        TextStyle::Small,
+        rgb(168, 180, 192),
+        HAlign::Center,
+        VAlign::Center,
+        false,
+        true,
+    );
+}
+
+fn paint_censor_overlay(
+    cv: &mut FrameCanvas<'_>,
+    st: &PaintState<'_>,
+    layout: &mut FrameLayout,
+    path: &Path,
+) {
+    layout.hits.clear();
+    layout.links.clear();
+    layout.bubbles.clear();
+    layout.chat_rows.clear();
+    layout.fav_sticker_hits.clear();
+
+    let s = |v: i32| scale(v, st.dpi);
+    let p = st.palette;
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: st.width,
+        bottom: st.height,
+    };
+    cv.fill_rect_alpha(full, rgb(8, 10, 14), 0.94);
+
+    let bar_h = s(48);
+    cv.fill_rect_alpha(
+        RECT {
+            left: 0,
+            top: 0,
+            right: st.width,
+            bottom: bar_h,
+        },
+        rgb(16, 22, 28),
+        0.96,
+    );
+    cv.hline(0, st.width, bar_h, rgb(42, 54, 64));
+
+    let viewport = RECT {
+        left: s(20),
+        top: bar_h + s(14),
+        right: st.width - s(20),
+        bottom: st.height - s(36),
+    };
+    if let Some((img_rect, _w, _h)) = cv.draw_fitted_photo(path, viewport) {
+        layout.censor_img_rect = img_rect;
+        // Crisp 1px frame around the editable photo bounds
+        let frame = RECT {
+            left: img_rect.left - 1,
+            top: img_rect.top - 1,
+            right: img_rect.right + 1,
+            bottom: img_rect.bottom + 1,
+        };
+        cv.hline(frame.left, frame.right, frame.top, rgb(60, 76, 90));
+        cv.hline(frame.left, frame.right, frame.bottom, rgb(60, 76, 90));
+        cv.vline(frame.left, frame.top, frame.bottom, rgb(60, 76, 90));
+        cv.vline(frame.right, frame.top, frame.bottom, rgb(60, 76, 90));
+
+        let iw = (img_rect.right - img_rect.left).max(1) as f32;
+        let ih = (img_rect.bottom - img_rect.top).max(1) as f32;
+        cv.push_clip(img_rect);
+        for r in st
+            .censor_rects
+            .iter()
+            .copied()
+            .chain(st.censor_draft.into_iter())
+        {
+            let x0 = img_rect.left + (r.x0.min(r.x1).clamp(0.0, 1.0) * iw).round() as i32;
+            let y0 = img_rect.top + (r.y0.min(r.y1).clamp(0.0, 1.0) * ih).round() as i32;
+            let x1 = img_rect.left + (r.x0.max(r.x1).clamp(0.0, 1.0) * iw).round() as i32;
+            let y1 = img_rect.top + (r.y0.max(r.y1).clamp(0.0, 1.0) * ih).round() as i32;
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let box_r = RECT {
+                left: x0,
+                top: y0,
+                right: x1,
+                bottom: y1,
+            };
+            match r.kind {
+                CensorKind::BlackBox => {
+                    cv.fill_rect(box_r, rgb(10, 12, 16));
+                    cv.hline(x0, x1, y0, p.accent);
+                    cv.hline(x0, x1, y1 - 1, p.accent);
+                    cv.vline(x0, y0, y1, p.accent);
+                    cv.vline(x1 - 1, y0, y1, p.accent);
+                }
+                CensorKind::Pixelate => {
+                    let cell = s(10).max(6);
+                    let mut py = y0;
+                    let mut row = 0;
+                    while py < y1 {
+                        let mut px = x0;
+                        let mut col = 0;
+                        while px < x1 {
+                            let c = if (row + col) % 2 == 0 {
+                                rgb(52, 62, 74)
+                            } else {
+                                rgb(84, 98, 114)
+                            };
+                            cv.fill_rect(
+                                RECT {
+                                    left: px,
+                                    top: py,
+                                    right: (px + cell).min(x1),
+                                    bottom: (py + cell).min(y1),
+                                },
+                                c,
+                            );
+                            px += cell;
+                            col += 1;
+                        }
+                        py += cell;
+                        row += 1;
+                    }
+                    cv.hline(x0, x1, y0, p.accent);
+                    cv.hline(x0, x1, y1 - 1, p.accent);
+                    cv.vline(x0, y0, y1, p.accent);
+                    cv.vline(x1 - 1, y0, y1, p.accent);
+                }
+            }
+        }
+        cv.pop_clip();
+    } else {
+        cv.draw_text(
+            "Gagal memuat gambar untuk disensor.",
+            viewport,
+            TextStyle::Regular,
+            rgb(235, 240, 245),
+            HAlign::Center,
+            VAlign::Center,
+            false,
+            false,
+        );
+    }
+
+    // Top toolbar buttons (right-to-left)
+    let btn_h = s(28);
+    let btn_y = (bar_h - btn_h) / 2;
+    let btn_bg = rgb(34, 44, 54);
+    let btn_fg = rgb(238, 242, 246);
+    let mut rx = st.width - s(12);
+
+    let black_active = st.censor_kind == CensorKind::BlackBox;
+    let pix_active = st.censor_kind == CensorKind::Pixelate;
+    let buttons: [(&str, i32, COLORREF, COLORREF, UiAction); 6] = [
+        ("×", s(30), rgb(180, 56, 56), rgb(255, 255, 255), UiAction::ClickCensorCancel),
+        ("✓ Terapkan", s(86), p.accent, p.accent_text, UiAction::ClickCensorApply),
+        ("Reset", s(54), btn_bg, btn_fg, UiAction::ClickCensorClear),
+        ("↶ Undo", s(60), btn_bg, btn_fg, UiAction::ClickCensorUndo),
+        (
+            "▦ Pikselasi",
+            s(82),
+            if pix_active { p.accent } else { btn_bg },
+            if pix_active { p.accent_text } else { btn_fg },
+            UiAction::SetCensorKind(CensorKind::Pixelate),
+        ),
+        (
+            "■ Kotak Hitam",
+            s(98),
+            if black_active { p.accent } else { btn_bg },
+            if black_active { p.accent_text } else { btn_fg },
+            UiAction::SetCensorKind(CensorKind::BlackBox),
+        ),
+    ];
+    for (lbl, w, bg, fg, act) in buttons {
+        let r = RECT {
+            left: rx - w,
+            top: btn_y,
+            right: rx,
+            bottom: btn_y + btn_h,
+        };
+        draw_button(cv, r, lbl, bg, fg, TextStyle::Small, s(6) as f32);
+        layout.hits.push(HitRegion { rect: r, action: act });
+        rx = r.left - s(6);
+    }
+
+    let title = format!("✏ Sensor Foto · {} area tertutup", st.censor_rects.len());
+    cv.draw_text(
+        &title,
+        RECT {
+            left: s(14),
+            top: 0,
+            right: rx - s(8),
+            bottom: bar_h,
+        },
+        TextStyle::Semibold,
+        rgb(238, 242, 246),
+        HAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+
+    cv.draw_text(
+        "Seret kotak di atas nomor rekening, nama, atau area sensitif · Ctrl+Z undo · Enter terapkan · Esc batal",
         RECT {
             left: s(16),
             top: st.height - s(28),

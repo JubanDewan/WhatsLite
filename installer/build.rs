@@ -48,7 +48,7 @@ fn main() {
         "whatslite-setup",
         "WhatsLite Setup",
         "Installer WhatsLite - Klien WhatsApp Native Ringan",
-        "WhatsLite-Setup-0.6.0.exe",
+        "WhatsLite-Setup-0.7.0.exe",
     );
     compile_rc(
         &out_dir,
@@ -88,8 +88,8 @@ fn compile_rc(
         r#"1 ICON "whatslite.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,6,0,0
-PRODUCTVERSION 0,6,0,0
+FILEVERSION 0,7,0,0
+PRODUCTVERSION 0,7,0,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -100,8 +100,8 @@ BEGIN
       VALUE "ProductName", "{product}\0"
       VALUE "FileDescription", "{desc}\0"
       VALUE "OriginalFilename", "{orig_file}\0"
-      VALUE "FileVersion", "0.6.0\0"
-      VALUE "ProductVersion", "0.6.0\0"
+      VALUE "FileVersion", "0.7.0\0"
+      VALUE "ProductVersion", "0.7.0\0"
     END
   END
   BLOCK "VarFileInfo"

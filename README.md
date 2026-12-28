@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.6.0-00A884?style=flat-square" alt="Version 0.6.0" />
+  <img src="https://img.shields.io/badge/Version-0.7.0-00A884?style=flat-square" alt="Version 0.7.0" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-1E2630?style=flat-square&logo=windows" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Built%20with-Rust%20%2B%20Win32%20Direct2D-1E2630?style=flat-square&logo=rust" alt="Rust + Win32 Direct2D" />
   <img src="https://img.shields.io/badge/External%20DLLs-0-00A884?style=flat-square" alt="Zero External DLLs" />
@@ -38,53 +38,68 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/assets/screenshot-info.png" alt="Panel Info Grup, ubah timer pesan sementara, serta kartu Polling, Lokasi, dan Kontak vCard di WhatsLite v0.6.0" width="100%" />
+      <img src="docs/assets/screenshot-censor.png" alt="Sensor cepat screenshot sebelum kirim dengan Kotak Hitam dan Pikselasi di WhatsLite v0.7.0" width="100%" />
+      <br />
+      <sub><strong>Sensor Cepat Screenshot Sebelum Kirim (v0.7.0)</strong> — klik <strong><code>✏ Sensor Foto</code></strong> setelah <code>Ctrl+V</code> atau drag-drop untuk menutup nomor rekening, alamat, atau nama dengan <strong><code>■ Kotak Hitam</code></strong> maupun <strong><code>▦ Pikselasi</code></strong> (diproses lokal via WIC, 0 KB RAM setelah selesai).</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/screenshot-info.png" alt="Panel Info Grup, ubah timer pesan sementara, serta kartu Polling, Lokasi, dan Kontak vCard di WhatsLite" width="100%" />
       <br />
       <sub><strong>Kartu Polling, Lokasi, Kontak &amp; Panel Info Chat/Grup</strong> — vote polling langsung, buka lokasi di Google Maps, mulai chat dari vCard, serta ubah <strong>Timer Pesan Sementara</strong> (<code>Mati / 24 jam / 7 hari / 90 hari</code>), salin <strong>Link Undangan Grup</strong>, dan lihat daftar anggota + badge <strong>Admin</strong>.</sub>
     </td>
+  </tr>
+  <tr>
     <td width="50%" align="center">
       <img src="docs/assets/screenshot-lightbox.png" alt="Pratinjau foto penuh Lightbox dalam aplikasi dengan zoom 50%-300%, pan, salin gambar, dan simpan sebagai" width="100%" />
       <br />
       <sub><strong>Lightbox Foto di Dalam Aplikasi</strong> — klik foto untuk melihat ukuran penuh dengan zoom <code>50%–300%</code> (scroll / tombol <code>- +</code>), seret untuk geser, <strong>Salin Gambar</strong> (<code>Ctrl+C</code>), dan <strong>Simpan Sebagai...</strong> (1 bitmap saja, langsung dilepas saat ditutup).</sub>
     </td>
-  </tr>
-  <tr>
     <td width="50%" align="center">
-      <img src="docs/assets/screenshot-picker.png" alt="Picker Emoji full-color Segoe UI Emoji dan tab Stiker Favorit di WhatsLite v0.6.0" width="100%" />
+      <img src="docs/assets/screenshot-picker.png" alt="Picker Emoji full-color Segoe UI Emoji dan tab Stiker Favorit di WhatsLite" width="100%" />
       <br />
       <sub><strong>Picker Emoji (<code>☺</code>), Reaksi Bebas &amp; Stiker Favorit</strong> — 64 emoji berwarna bawaan Windows (<strong>0 KB aset</strong>) untuk kotak pesan maupun reaksi emoji bebas, plus tab <strong><code>★ Stiker</code></strong> untuk menyimpan &amp; mengirim ulang stiker favorit.</sub>
     </td>
-    <td width="50%" align="center">
-      <img src="docs/assets/screenshot-gallery.png" alt="Panel Galeri Media, Dokumen, dan Tautan per chat di WhatsLite v0.6.0" width="100%" />
-      <br />
-      <sub><strong>Panel Galeri Media, Dokumen &amp; Tautan</strong> — akses langsung seluruh foto, dokumen, dan link di chat aktif dari query SQLite lokal tanpa scroll panjang (memori dilepas ke 0 KB saat ditutup).</sub>
-    </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/assets/screenshot-mention.png" alt="Popup Mention @Anggota di grup dengan navigasi keyboard ringan di WhatsLite v0.6.0" width="100%" />
+      <img src="docs/assets/screenshot-gallery.png" alt="Panel Galeri Media, Dokumen, dan Tautan per chat di WhatsLite" width="100%" />
       <br />
-      <sub><strong>Mention <code>@Anggota</code> di Grup &amp; Badge <code>@</code></strong> — ketik <code>@</code> di grup untuk menandai anggota lewat popup Direct2D ringan (<code>↑↓</code> + <code>Enter</code>/<code>Tab</code>) lengkap dengan badge <code>@</code> di daftar chat.</sub>
+      <sub><strong>Panel Galeri Media, Dokumen &amp; Tautan</strong> — akses langsung seluruh foto, dokumen, dan link di chat aktif dari query SQLite lokal tanpa scroll panjang (memori dilepas ke 0 KB saat ditutup).</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/screenshot-theme.png" alt="Kustomisasi tema OLED, warna aksen Ocean Blue, dan wallpaper gambar area chat di WhatsLite v0.6.0" width="100%" />
+      <img src="docs/assets/screenshot-mention.png" alt="Popup Mention @Anggota di grup dengan navigasi keyboard ringan di WhatsLite" width="100%" />
       <br />
-      <sub><strong>Kustomisasi Tema, Warna &amp; Wallpaper</strong> — diakses dari menu <strong>Setting</strong>: mode <strong>OLED Hitam Pekat</strong> + aksen <strong>Ocean Blue</strong> (atau warna bebas) + wallpaper gambar area chat via Windows WIC.</sub>
+      <sub><strong>Mention <code>@Anggota</code> di Grup &amp; Badge <code>@</code></strong> — ketik <code>@</code> di grup untuk menandai anggota lewat popup Direct2D ringan (<code>↑↓</code> + <code>Enter</code>/<code>Tab</code>) lengkap dengan badge <code>@</code> di daftar chat.</sub>
     </td>
   </tr>
 </table>
 
 <p align="center">
-  <img src="docs/assets/screenshot-installer.png" alt="Installer GUI native Win32 WhatsLite Setup 0.6.0" width="460" />
+  <img src="docs/assets/screenshot-theme.png" alt="Kustomisasi tema OLED, warna aksen Ocean Blue, dan wallpaper gambar area chat di WhatsLite" width="76%" />
   <br />
-  <sub><strong>Installer Native Win32 (5,10 MB)</strong> — per-user tanpa hak Administrator, terdaftar di Installed Apps &amp; dilengkapi uninstaller bersih.</sub>
+  <sub><strong>Kustomisasi Tema, Warna &amp; Wallpaper</strong> — diakses dari menu <strong>Setting</strong>: mode <strong>OLED Hitam Pekat</strong> + aksen <strong>Ocean Blue</strong> (atau warna bebas) + wallpaper gambar area chat via Windows WIC (<code>960×600</code> hemat RAM).</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/screenshot-installer.png" alt="Installer GUI native Win32 WhatsLite Setup 0.7.0" width="460" />
+  <br />
+  <sub><strong>Installer Native Win32 (5,12 MB)</strong> — per-user tanpa hak Administrator, terdaftar di Installed Apps &amp; dilengkapi uninstaller bersih.</sub>
 </p>
 
 ---
 
 ## Fitur Utama
 
-### Baru di v0.6.0 (Lengkap &amp; Tetap Ultra-Ringan)
+### Baru di v0.7.0 (Notifikasi Suara Cerdas &amp; Sensor Cepat Screenshot)
+- **Notifikasi Suara Cerdas + Klik Balon Buka Chat + Mode Privasi Notif (`Setting → Suara Notifikasi`):**
+  - Pilih **Nada Lembut WhatsLite** *(chime dua nada 220 ms disintesis instan di memori, 0 KB aset eksternal &amp; 0 KB RAM saat diam)*, **Suara Bawaan Windows**, **File `.wav` Custom**, atau **Mati (Senyap)** lengkap dengan tombol **▶ Tes Suara Notifikasi**.
+  - **Cerdas &amp; Anti-Spam:** Menghormati **Mute (`🔇`)**, *cooldown* anti-spam 2 detik, tidak berbunyi bila chat tersebut sedang aktif dibuka, dan **klik balon notifikasi Windows langsung memunculkan WhatsLite serta membuka chat pengirimnya**.
+  - **Mode Privasi Notifikasi:** Opsi **Sembunyikan Isi Pesan di Notifikasi** agar balon hanya menampilkan *"Pesan baru dari [Nama]"* saat bekerja di kantor atau layar proyektor.
+- **Sensor Cepat Screenshot Sebelum Kirim (`■ Kotak Hitam` &amp; `▦ Pikselasi`):**
+  - Setelah `Win+Shift+S` → `Ctrl+V` atau seret foto ke jendela, klik thumbnail foto atau tombol **`✏ Sensor Foto`** di bar pratinjau untuk menyeret kotak sensor di atas nomor rekening, alamat, atau info sensitif.
+  - Mendukung **`■ Kotak Hitam`** permanen maupun **`▦ Pikselasi`** mosaik, lengkap dengan **`↶ Undo` (`Ctrl+Z`)**, **`Reset`**, dan **`✓ Terapkan` (`Enter`)** — dirender lokal via Windows WIC lalu buffer gambar langsung dilepas (**0 KB RAM**).
+
+### Fitur Lengkap v0.6.0 (Tetap Ultra-Ringan)
 - **Pemutar Voice Note Inline (`▶` + `1x / 1.5x / 2x`):** Memutar pesan suara `.ogg` (Opus) langsung di dalam bubble chat tanpa aplikasi eksternal! Menggunakan decoder **pure-Rust** (`ogg` + `mousiki`, **0 DLL eksternal**) dan API audio bawaan Windows (`winmm.dll` / `waveOut`) pada thread transien dengan perubahan kecepatan **`1x` / `1.5x` / `2x`** yang menjaga nada suara (*pitch-preserving OLA*). Saat berhenti, buffer PCM langsung dibebaskan (**0 KB RAM** &amp; **0% CPU**).
 - **Simpan &amp; Kirim Stiker Favorit (`★ Stiker`):** Klik kanan stiker apa pun di chat → **Simpan ke Stiker Favorit ★**, lalu kirim kembali kapan saja lewat tombol **`☺` → tab `★ Stiker`** (klik kanan stiker di picker untuk menghapus).
 - **Teruskan Pesan (*Forward*) &amp; Pesan Berbintang (`⭐`):** Klik kanan pesan → **Bintangi pesan ⭐** (sinkron dengan HP) dan lihat seluruh pesan berbintang lewat chip filter **`⭐`** di sidebar; atau pilih **Teruskan pesan...** untuk mengirim ulang ke chat/grup lain melalui modal pemilih target.
@@ -106,14 +121,14 @@
 
 ## Performa Terukur
 
-Diukur langsung pada rilis **WhatsLite v0.6.0** (`x86_64-pc-windows-gnu`, `opt-level = "z"`, LTO, stripped):
+Diukur langsung pada rilis **WhatsLite v0.7.0** (`x86_64-pc-windows-gnu`, `opt-level = "z"`, LTO, stripped):
 
-| Metrik | WhatsLite v0.6.0 | Klien Berbasis Electron / WebView (Umum) |
+| Metrik | WhatsLite v0.7.0 | Klien Berbasis Electron / WebView (Umum) |
 | :--- | :--- | :--- |
-| **Ukuran Installer** | **5,10 MB** (`WhatsLite-Setup-0.6.0.exe`) | ~80 – 150 MB |
-| **Ukuran Binary `.exe`** | **10,39 MB** (tunggal, portabel) | ~200 – 450 MB terpasang |
-| **Konsumsi RAM Aktif (Commit / Working Set)** | **~14 MB** Commit · **Auto-Trim otomatis** pasca-sync, saat diam, minimize &amp; Tray | ~300 – 700+ MB |
-| **Working Set saat Minimize / System Tray** | **~2 – 6 MB** *(lepas seluruh cache bitmap + `PRAGMA shrink_memory` + `HeapCompact`)* | ~150 – 400+ MB |
+| **Ukuran Installer** | **5,12 MB** (`WhatsLite-Setup-0.7.0.exe`) | ~80 – 150 MB |
+| **Ukuran Binary `.exe`** | **10,41 MB** (tunggal, portabel) | ~200 – 450 MB terpasang |
+| **Konsumsi RAM Aktif (Commit / Working Set)** | **~13,7 MB** Commit · **Auto-Trim otomatis** pasca-sync, saat diam, minimize &amp; Tray | ~300 – 700+ MB |
+| **Working Set saat Minimize / System Tray** | **~0,3 – 2,2 MB** *(lepas seluruh cache bitmap + `PRAGMA shrink_memory` + `HeapCompact`)* | ~150 – 400+ MB |
 | **Konsumsi CPU saat Idle** | **0%** (event-driven `GetMessageW`, thread audio 0 saat berhenti) | 1 – 5% |
 | **Dependensi DLL Eksternal** | **0** (hanya DLL bawaan Windows, termasuk `winmm.dll`) | Bundel Chromium + Node.js |
 | **Cache Bitmap &amp; DB Aktif** | Maks. **5** thumbnail + **20** avatar (`36×36`, ~103 KB) + **1** wallpaper (`960×600`) + SQLite **512 KB** | Tidak dibatasi / browser heap |
@@ -123,13 +138,13 @@ Diukur langsung pada rilis **WhatsLite v0.6.0** (`x86_64-pc-windows-gnu`, `opt-l
 ## Instalasi
 
 ### 1. Menggunakan Installer Windows (Disarankan)
-1. Unduh `WhatsLite-Setup-0.6.0.exe` dari halaman **Releases**.
+1. Unduh `WhatsLite-Setup-0.7.0.exe` dari halaman **Releases**.
 2. Jalankan installer — **tidak memerlukan hak Administrator (tanpa UAC)**, terpasang rapi di `%LOCALAPPDATA%\Programs\WhatsLite`.
 3. Pilih opsi shortcut Start Menu, Desktop, atau autostart saat Windows menyala, lalu klik **Pasang**.
 
 Untuk instalasi otomatis (*silent*):
 ```powershell
-.\WhatsLite-Setup-0.6.0.exe --silent
+.\WhatsLite-Setup-0.7.0.exe --silent
 ```
 Opsi CLI tambahan: `--dir <folder>`, `--no-shortcuts`, `--no-launch`, `--no-register`.
 
@@ -150,7 +165,8 @@ Buka **Settings → Installed Apps → WhatsLite → Uninstall** (atau jalankan 
 | :--- | :--- |
 | `Enter` / `Shift+Enter` | Kirim pesan (atau sisipkan `@mention` saat popup terbuka) / Baris baru |
 | `@` di grup | Buka popup tag `@Anggota` (`↑`/`↓` pilih, `Enter`/`Tab` sisipkan, `Esc` tutup) |
-| `Ctrl+V` | Tempel screenshot, file dari Explorer, atau teks ke kotak pesan |
+| `Ctrl+V` | Tempel screenshot, file dari Explorer, atau teks ke kotak pesan (klik `✏ Sensor Foto` untuk menyensor sebelum kirim) |
+| `Ctrl+Z` / `Enter` (di Sensor Foto) | Undo kotak sensor terakhir / Terapkan sensor foto |
 | `Ctrl+C` (di Lightbox) | Salin foto yang sedang dibuka di Lightbox ke clipboard (`CF_DIB`) |
 | `Scroll` / `Seret` (di Lightbox) | Zoom foto `50%–300%` / Geser area foto |
 | `Ctrl+O` | Buka pemilih file (mendukung banyak file sekaligus) |
@@ -178,14 +194,14 @@ Buka **Settings → Installed Apps → WhatsLite → Uninstall** (atau jalankan 
 
 ### Menjalankan Tes &amp; Build Aplikasi
 ```powershell
-# Jalankan seluruh unit test (28 test offline)
+# Jalankan seluruh unit test (30 test offline)
 cargo test
 
 # Build executable rilis teroptimasi -> target\release\whatslite.exe
 cargo build --release
 ```
 
-### Membangun Installer (`dist\WhatsLite-Setup-0.6.0.exe`)
+### Membangun Installer (`dist\WhatsLite-Setup-0.7.0.exe`)
 Satu perintah berikut membangun `whatslite.exe`, `whatslite-uninstall.exe`, mengompres payload dengan DEFLATE, lalu menyusun installer native Win32:
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\build-installer.ps1

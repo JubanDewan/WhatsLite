@@ -17,6 +17,7 @@ use windows::Win32::System::Com::{
 };
 use windows::core::PCWSTR;
 
+use crate::model::{CensorKind, CensorRect};
 use crate::ui::theme::to_wide;
 
 /// Maximum source dimension allowed for safe bounded decoding (prevents decompression bombs).
@@ -384,6 +385,94 @@ pub fn decode_circular_avatar(path: &Path, size: u32) -> Option<DecodedThumb> {
     })
 }
 
+/// Applies irreversible BlackBox / mosaic Pixelate redactions onto a copy of `src`
+/// and writes the censored result to `dst_png` via Windows WIC (0 KB RAM retained after return).
+pub fn apply_redactions_to_png(
+    src: &Path,
+    rects: &[CensorRect],
+    dst_png: &Path,
+) -> Result<(), String> {
+    let mut decoded = decode_thumbnail(src, 4096, 4096)
+        .ok_or_else(|| "Gagal membaca gambar untuk disensor.".to_owned())?;
+    let w = decoded.width as usize;
+    let h = decoded.height as usize;
+    if w == 0 || h == 0 {
+        return Err("Dimensi gambar tidak valid.".into());
+    }
+
+    let block = ((w.min(h)) / 42).clamp(10, 28);
+    for r in rects {
+        let fx0 = r.x0.min(r.x1).clamp(0.0, 1.0);
+        let fy0 = r.y0.min(r.y1).clamp(0.0, 1.0);
+        let fx1 = r.x0.max(r.x1).clamp(0.0, 1.0);
+        let fy1 = r.y0.max(r.y1).clamp(0.0, 1.0);
+        let x0 = ((fx0 * w as f32).floor() as usize).min(w);
+        let y0 = ((fy0 * h as f32).floor() as usize).min(h);
+        let x1 = ((fx1 * w as f32).ceil() as usize).min(w);
+        let y1 = ((fy1 * h as f32).ceil() as usize).min(h);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        match r.kind {
+            CensorKind::BlackBox => {
+                for y in y0..y1 {
+                    let row_off = y * w * 4;
+                    for x in x0..x1 {
+                        let i = row_off + x * 4;
+                        decoded.pixels[i] = 16;
+                        decoded.pixels[i + 1] = 12;
+                        decoded.pixels[i + 2] = 10;
+                        decoded.pixels[i + 3] = 255;
+                    }
+                }
+            }
+            CensorKind::Pixelate => {
+                let mut by = y0;
+                while by < y1 {
+                    let by_end = (by + block).min(y1);
+                    let mut bx = x0;
+                    while bx < x1 {
+                        let bx_end = (bx + block).min(x1);
+                        let mut sum_b = 0u64;
+                        let mut sum_g = 0u64;
+                        let mut sum_r = 0u64;
+                        let mut cnt = 0u64;
+                        for y in by..by_end {
+                            let row_off = y * w * 4;
+                            for x in bx..bx_end {
+                                let i = row_off + x * 4;
+                                sum_b += u64::from(decoded.pixels[i]);
+                                sum_g += u64::from(decoded.pixels[i + 1]);
+                                sum_r += u64::from(decoded.pixels[i + 2]);
+                                cnt += 1;
+                            }
+                        }
+                        if cnt > 0 {
+                            let avg_b = (sum_b / cnt) as u8;
+                            let avg_g = (sum_g / cnt) as u8;
+                            let avg_r = (sum_r / cnt) as u8;
+                            for y in by..by_end {
+                                let row_off = y * w * 4;
+                                for x in bx..bx_end {
+                                    let i = row_off + x * 4;
+                                    decoded.pixels[i] = avg_b;
+                                    decoded.pixels[i + 1] = avg_g;
+                                    decoded.pixels[i + 2] = avg_r;
+                                    decoded.pixels[i + 3] = 255;
+                                }
+                            }
+                        }
+                        bx = bx_end;
+                    }
+                    by = by_end;
+                }
+            }
+        }
+    }
+
+    encode_bgra_to_png(decoded.width, decoded.height, &decoded.pixels, dst_png)
+}
+
 pub fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if src_w <= max_w && src_h <= max_h {
         return (src_w.max(1), src_h.max(1));
@@ -477,5 +566,55 @@ mod tests {
         assert_eq!(circle.pixels[3], 0);
         let center_idx = ((18 * 36 + 18) * 4) as usize;
         assert_eq!(circle.pixels[center_idx + 3], 255);
+    }
+
+    #[test]
+    fn apply_redactions_destroys_pixels_for_blackbox_and_pixelate() {
+        let _com = ComGuard::init_sta();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("orig.png");
+        let dst = dir.path().join("redacted.png");
+        let (w, h) = (64u32, 64u32);
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                // Alternating bright white / bright green stripes
+                if (x + y) % 2 == 0 {
+                    bgra[i..i + 4].copy_from_slice(&[250, 250, 250, 255]);
+                } else {
+                    bgra[i..i + 4].copy_from_slice(&[50, 220, 40, 255]);
+                }
+            }
+        }
+        encode_bgra_to_png(w, h, &bgra, &src).unwrap();
+
+        let rects = [
+            CensorRect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 0.5,
+                y1: 0.5,
+                kind: CensorKind::BlackBox,
+            },
+            CensorRect {
+                x0: 0.5,
+                y0: 0.5,
+                x1: 1.0,
+                y1: 1.0,
+                kind: CensorKind::Pixelate,
+            },
+        ];
+        apply_redactions_to_png(&src, &rects, &dst).unwrap();
+        let out = decode_thumbnail(&dst, 64, 64).unwrap();
+
+        // Top-left quadrant must be solid dark black
+        let tl = ((8 * 64 + 8) * 4) as usize;
+        assert!(out.pixels[tl] < 24 && out.pixels[tl + 1] < 24 && out.pixels[tl + 2] < 24);
+
+        // Bottom-right mosaic block must have uniform averaged pixels across adjacent coordinates
+        let p1 = ((40 * 64 + 40) * 4) as usize;
+        let p2 = ((40 * 64 + 41) * 4) as usize;
+        assert_eq!(out.pixels[p1..p1 + 3], out.pixels[p2..p2 + 3]);
     }
 }

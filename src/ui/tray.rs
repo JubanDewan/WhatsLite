@@ -7,8 +7,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
@@ -16,6 +16,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const WM_TRAY_CALLBACK: u32 = WM_APP + 2;
+/// Shell notification sent via `WM_TRAY_CALLBACK` when the user clicks a tray balloon popup.
+pub const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 const TRAY_UID: u32 = 1;
 const RESOURCE_ICON_ID: usize = 1;
 
@@ -89,7 +91,8 @@ impl TrayIcon {
         data.hWnd = self.hwnd;
         data.uID = TRAY_UID;
         data.uFlags = NIF_INFO;
-        data.dwInfoFlags = NIIF_INFO;
+        // NIIF_NOSOUND prevents Windows Shell from double-playing its own beep on top of WhatsLite's sound setting.
+        data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
         write_wide_slice(&mut data.szInfoTitle, title);
         write_wide_slice(&mut data.szInfo, body);
         unsafe {

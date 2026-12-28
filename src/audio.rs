@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use mousiki::c_style_api::opus_decoder::{OpusDecoder, opus_decode, opus_decoder_create};
 use mousiki::c_style_api::opus_encoder::{opus_encode, opus_encoder_create};
 
-use crate::model::VoicePlaybackState;
+use crate::model::{NotifSoundKind, VoicePlaybackState};
 
 const SAMPLE_RATE: u32 = 48_000;
 const MAX_AUDIO_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -587,6 +587,112 @@ fn play_pcm_windows(
     Ok(())
 }
 
+/// Synthesizes a gentle, warm two-note WhatsLite notification chime (220 ms @ 24 kHz mono PCM,
+/// ~10.5 KB transient buffer, 0 KB external audio assets).
+pub fn synthesize_soft_chime() -> DecodedAudio {
+    const SR: u32 = 24_000;
+    const TOTAL_MS: usize = 220;
+    let total_samples = (SR as usize * TOTAL_MS) / 1000;
+    let note2_start = (SR as usize * 85) / 1000;
+    let mut samples = Vec::with_capacity(total_samples);
+
+    for i in 0..total_samples {
+        let t = i as f32 / SR as f32;
+        let mut s = 0.0f32;
+
+        // First soft tone: F5 (698.46 Hz) + gentle 2nd harmonic
+        if i < (SR as usize * 130) / 1000 {
+            let env = (i as f32 / 140.0).min(1.0) * (-t * 22.0).exp();
+            s += (2.0 * std::f32::consts::PI * 698.46 * t).sin() * 0.72 * env;
+            s += (2.0 * std::f32::consts::PI * 1396.91 * t).sin() * 0.16 * env;
+        }
+        // Second crisp rising tone: A5 (880.0 Hz)
+        if i >= note2_start {
+            let i2 = i - note2_start;
+            let t2 = i2 as f32 / SR as f32;
+            let env2 = (i2 as f32 / 140.0).min(1.0) * (-t2 * 19.0).exp();
+            s += (2.0 * std::f32::consts::PI * 880.0 * t2).sin() * 0.78 * env2;
+            s += (2.0 * std::f32::consts::PI * 1760.0 * t2).sin() * 0.14 * env2;
+        }
+        samples.push((s * 14_500.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+    }
+    DecodedAudio {
+        sample_rate: SR,
+        samples,
+    }
+}
+
+/// Plays a non-blocking incoming message notification sound according to the user's setting.
+/// Keeps 0 KB audio buffers in RAM once playback finishes.
+pub fn play_notification_sound(kind: NotifSoundKind, custom_wav: Option<&Path>) {
+    match kind {
+        NotifSoundKind::Off => {}
+        NotifSoundKind::System => {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::Media::Audio::{
+                    PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT,
+                };
+                let alias: Vec<u16> = "SystemNotification\0".encode_utf16().collect();
+                let played = unsafe {
+                    PlaySoundW(
+                        alias.as_ptr(),
+                        std::ptr::null_mut(),
+                        SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
+                    ) != 0
+                };
+                if !played {
+                    play_soft_chime_async();
+                }
+            }
+        }
+        NotifSoundKind::CustomWav => {
+            #[cfg(windows)]
+            {
+                if let Some(p) = custom_wav
+                    && p.is_file()
+                    && std::fs::metadata(p).is_ok_and(|m| m.len() > 0 && m.len() <= 2 * 1024 * 1024)
+                {
+                    use windows_sys::Win32::Media::Audio::{
+                        PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT,
+                    };
+                    let mut wide: Vec<u16> = p.to_string_lossy().encode_utf16().collect();
+                    wide.push(0);
+                    let played = unsafe {
+                        PlaySoundW(
+                            wide.as_ptr(),
+                            std::ptr::null_mut(),
+                            SND_FILENAME | SND_ASYNC | SND_NODEFAULT,
+                        ) != 0
+                    };
+                    if played {
+                        return;
+                    }
+                }
+                play_soft_chime_async();
+            }
+        }
+        NotifSoundKind::SoftChime => {
+            #[cfg(windows)]
+            play_soft_chime_async();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn play_soft_chime_async() {
+    let _ = std::thread::Builder::new()
+        .name("whatslite-chime".into())
+        .spawn(|| {
+            let chime = synthesize_soft_chime();
+            let stop = AtomicBool::new(false);
+            let pos = AtomicU32::new(0);
+            let speed = AtomicU8::new(10);
+            let noop: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let _ = play_pcm_windows(&chime, &stop, &pos, &speed, &noop);
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,5 +711,13 @@ mod tests {
         fill_ola_chunk(&decoded.samples, &mut cursor, 20, &mut out);
         assert!(!out.is_empty());
         assert!(cursor > out.len()); // 2.0x advances source cursor faster than output length
+    }
+
+    #[test]
+    fn soft_chime_synthesizes_clean_bounded_pcm() {
+        let chime = synthesize_soft_chime();
+        assert_eq!(chime.sample_rate, 24_000);
+        assert!(chime.duration_ms() >= 200 && chime.duration_ms() <= 240);
+        assert!(chime.samples.iter().any(|&s| s.abs() > 2000));
     }
 }

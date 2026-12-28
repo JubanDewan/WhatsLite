@@ -191,6 +191,53 @@ impl WallpaperKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NotifSoundKind {
+    #[default]
+    SoftChime,
+    System,
+    CustomWav,
+    Off,
+}
+
+impl NotifSoundKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SoftChime => "chime",
+            Self::System => "system",
+            Self::CustomWav => "custom",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "system" => Self::System,
+            "custom" => Self::CustomWav,
+            "off" => Self::Off,
+            _ => Self::SoftChime,
+        }
+    }
+}
+
+/// Redaction brush mode for quick screenshot censoring before sending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CensorKind {
+    #[default]
+    BlackBox,
+    Pixelate,
+}
+
+/// Normalized (`0.0..=1.0`) rectangular region to redact on a pending photo before sending.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CensorRect {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub kind: CensorKind,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppearanceConfig {
     pub theme_mode: ThemeMode,
@@ -202,6 +249,12 @@ pub struct AppearanceConfig {
     pub wallpaper_dim: u8,
     /// Font zoom percentage (`80..=150`, default `100`).
     pub font_zoom: u8,
+    /// Incoming message notification sound mode (0 KB asset SoftChime by default).
+    pub notif_sound: NotifSoundKind,
+    /// Optional user-selected `.wav` file when `notif_sound == NotifSoundKind::CustomWav`.
+    pub notif_wav_path: Option<PathBuf>,
+    /// When true, Windows notifications hide message body text ("Pesan baru dari <Nama>").
+    pub hide_notif_preview: bool,
 }
 
 impl Default for AppearanceConfig {
@@ -213,6 +266,9 @@ impl Default for AppearanceConfig {
             wallpaper_path: None,
             wallpaper_dim: 40,
             font_zoom: 100,
+            notif_sound: NotifSoundKind::SoftChime,
+            notif_wav_path: None,
+            hide_notif_preview: false,
         }
     }
 }

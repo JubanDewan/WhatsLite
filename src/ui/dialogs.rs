@@ -261,6 +261,28 @@ pub fn pick_wallpaper_image(hwnd: HWND) -> Option<PathBuf> {
     (len > 0).then(|| PathBuf::from(String::from_utf16_lossy(&file_buf[..len])))
 }
 
+/// Opens a native Windows file picker for selecting a custom `.wav` notification sound.
+pub fn pick_notification_wav(hwnd: HWND) -> Option<PathBuf> {
+    let mut file_buf = vec![0u16; 4096];
+    let filter: Vec<u16> = "File Suara WAV (*.wav)\0*.wav\0\0"
+        .encode_utf16()
+        .collect();
+    let title = to_wide("Pilih Suara Notifikasi Custom (.wav)");
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+    (len > 0).then(|| PathBuf::from(String::from_utf16_lossy(&file_buf[..len])))
+}
+
 /// Opens the native Windows Color Picker (`ChooseColorW`) and returns the chosen `0x00RRGGBB`.
 pub fn pick_custom_color(hwnd: HWND, initial_rrggbb: u32) -> Option<u32> {
     let r = (initial_rrggbb >> 16) & 0xFF;

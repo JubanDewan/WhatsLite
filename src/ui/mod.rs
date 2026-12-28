@@ -48,16 +48,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::audio::VoicePlayer;
 use crate::backend::BackendHandle;
 use crate::model::{
-    AppearanceConfig, BackendCmd, ChatFilter, ChatInfoDetails, ChatMessage, ChatSummary,
-    EditTarget, FavSticker, GalleryItem, GalleryTab, GroupMember, LinkState, MessageKind,
-    PAGE_SIZE, PendingFile, PickerTab, Quote, ThemeMode, TypingActivity, UiEvent, WallpaperKind,
+    AppearanceConfig, BackendCmd, CensorKind, CensorRect, ChatFilter, ChatInfoDetails, ChatMessage,
+    ChatSummary, EditTarget, FavSticker, GalleryItem, GalleryTab, GroupMember, LinkState,
+    MessageKind, NotifSoundKind, PAGE_SIZE, PendingFile, PickerTab, Quote, ThemeMode,
+    TypingActivity, UiEvent, WallpaperKind, now_unix,
 };
 use crate::ui::d2d::D2dRenderer;
 use crate::ui::paint::{
     FrameLayout, PICKER_EMOJIS, PaintState, UiAction, compute_child_rects, paint_window, scale,
 };
 use crate::ui::theme::{ACCENT_PRESETS, GdiResources, Palette, to_wide};
-use crate::ui::tray::{TrayIcon, WM_TRAY_CALLBACK};
+use crate::ui::tray::{NIN_BALLOONUSERCLICK, TrayIcon, WM_TRAY_CALLBACK};
 
 const WM_APP_BACKEND: u32 = WM_APP + 1;
 const WM_APP_SEND: u32 = WM_APP + 3;
@@ -149,6 +150,12 @@ const SETTINGS_TOPMOST: u32 = 2260;
 const SETTINGS_TRAY: u32 = 2261;
 const SETTINGS_LOGOUT: u32 = 2262;
 const SETTINGS_RELINK: u32 = 2263;
+const NOTIF_SOUND_CHIME: u32 = 2270;
+const NOTIF_SOUND_SYSTEM: u32 = 2271;
+const NOTIF_SOUND_CUSTOM: u32 = 2272;
+const NOTIF_SOUND_OFF: u32 = 2273;
+const NOTIF_SOUND_TEST: u32 = 2274;
+const NOTIF_HIDE_PREVIEW: u32 = 2275;
 
 const TRAY_OPEN: u32 = 3001;
 const TRAY_QUIT: u32 = 3002;
@@ -240,6 +247,14 @@ struct AppState {
     lightbox_pan: (i32, i32),
     lightbox_drag: Option<(i32, i32, i32, i32)>,
     requested_avatars: HashSet<String>,
+    // v0.7.0 notification & screenshot censor state
+    last_notif_sound: Option<Instant>,
+    last_notified_chat_jid: Option<String>,
+    censor_pending_idx: Option<usize>,
+    censor_kind: CensorKind,
+    censor_rects: Vec<CensorRect>,
+    censor_drag_start: Option<(f32, f32)>,
+    censor_draft: Option<CensorRect>,
 }
 
 impl AppState {
@@ -258,7 +273,9 @@ impl AppState {
 
     fn sync_child_controls(&mut self) {
         let show_pairing = self.show_pairing_screen();
-        let modal_open = self.lightbox_path.is_some() || self.forward_target.is_some();
+        let modal_open = self.lightbox_path.is_some()
+            || self.forward_target.is_some()
+            || self.censor_pending_idx.is_some();
         let rects = compute_child_rects(
             self.width,
             self.height,
@@ -431,14 +448,39 @@ impl AppState {
                             });
                         }
                     }
-                    if notify && !self.window_is_active() {
-                        let preview = if !message.body.is_empty() {
-                            message.body.chars().take(90).collect::<String>()
-                        } else {
-                            format!("[{}]", message.kind.label())
-                        };
-                        self.tray.show_balloon(&chat_name, &preview);
-                        dialogs::flash_taskbar_once(self.hwnd);
+                    if notify {
+                        let active_this_chat = self.window_is_active()
+                            && self.active_chat.as_deref() == Some(chat_jid.as_str());
+                        if !active_this_chat {
+                            let cooldown_ok = self
+                                .last_notif_sound
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+                            if cooldown_ok {
+                                self.last_notif_sound = Some(Instant::now());
+                                crate::audio::play_notification_sound(
+                                    self.appearance.notif_sound,
+                                    self.appearance.notif_wav_path.as_deref(),
+                                );
+                            }
+                            if !self.window_is_active() {
+                                self.last_notified_chat_jid = Some(chat_jid.clone());
+                                let (title, preview) = if self.appearance.hide_notif_preview {
+                                    (
+                                        "WhatsLite".to_owned(),
+                                        format!("Pesan baru dari {chat_name}"),
+                                    )
+                                } else {
+                                    let body = if !message.body.is_empty() {
+                                        message.body.chars().take(90).collect::<String>()
+                                    } else {
+                                        format!("[{}]", message.kind.label())
+                                    };
+                                    (chat_name.clone(), body)
+                                };
+                                self.tray.show_balloon(&title, &preview);
+                                dialogs::flash_taskbar_once(self.hwnd);
+                            }
+                        }
                     }
                 }
                 UiEvent::SearchResults { query, results } => {
@@ -1028,6 +1070,88 @@ impl AppState {
             unsafe { SetFocus(self.composer_edit) };
         }
         self.invalidate();
+    }
+
+    fn open_censor_for_pending(&mut self, idx: usize) {
+        if self.pending_files.get(idx).is_none_or(|f| !f.is_image) {
+            return;
+        }
+        self.picker_open = false;
+        self.picker_reaction_target = None;
+        self.censor_pending_idx = Some(idx);
+        self.censor_rects.clear();
+        self.censor_drag_start = None;
+        self.censor_draft = None;
+        self.d2d.clear_lightbox_cache();
+        self.sync_child_controls();
+        unsafe { SetFocus(self.hwnd) };
+        self.invalidate();
+    }
+
+    fn close_censor(&mut self) {
+        if self.censor_pending_idx.is_none() {
+            return;
+        }
+        self.censor_pending_idx = None;
+        self.censor_rects.clear();
+        self.censor_rects.shrink_to_fit();
+        self.censor_drag_start = None;
+        self.censor_draft = None;
+        self.d2d.clear_lightbox_cache();
+        self.sync_child_controls();
+        self.schedule_idle_trim(1500);
+        if self.active_chat.is_some() {
+            unsafe { SetFocus(self.composer_edit) };
+        }
+        self.invalidate();
+    }
+
+    fn apply_censor(&mut self) {
+        let Some(idx) = self.censor_pending_idx else {
+            return;
+        };
+        if self.censor_rects.is_empty() {
+            self.close_censor();
+            return;
+        }
+        let Some(orig_path) = self.pending_files.get(idx).map(|f| f.path.clone()) else {
+            self.close_censor();
+            return;
+        };
+        let paste_dir = self.data_dir.join("pasted");
+        let ts = now_unix();
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_millis())
+            .unwrap_or(0);
+        let out_path = paste_dir.join(format!("redacted-{ts}-{ms:03}.png"));
+        match wic::apply_redactions_to_png(&orig_path, &self.censor_rects, &out_path) {
+            Ok(()) => {
+                if let Some(pf) = self.pending_files.get_mut(idx) {
+                    let old_path = pf.path.clone();
+                    let old_temp = pf.cleanup_on_cancel;
+                    pf.path = out_path.clone();
+                    pf.size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(pf.size);
+                    pf.cleanup_on_cancel = true;
+                    if old_temp && old_path != out_path {
+                        let _ = std::fs::remove_file(&old_path);
+                    }
+                }
+                self.d2d.clear_thumb_cache();
+                self.notice = Some((
+                    format!(
+                        "Sensor diterapkan ({} area tertutup) — tekan Enter / Kirim.",
+                        self.censor_rects.len()
+                    ),
+                    false,
+                ));
+                self.close_censor();
+            }
+            Err(err) => {
+                self.notice = Some((err, true));
+                self.close_censor();
+            }
+        }
     }
 
     fn schedule_idle_trim(&self, delay_ms: u32) {
@@ -1972,6 +2096,25 @@ impl AppState {
                 }
             }
             UiAction::ClickCloseLightbox => self.close_lightbox(),
+            // v0.7.0 screenshot censor actions
+            UiAction::ClickCensorPending(idx) => self.open_censor_for_pending(idx),
+            UiAction::SetCensorKind(kind) => {
+                self.censor_kind = kind;
+                self.invalidate();
+            }
+            UiAction::ClickCensorUndo => {
+                if self.censor_rects.pop().is_some() {
+                    self.invalidate();
+                }
+            }
+            UiAction::ClickCensorClear => {
+                if !self.censor_rects.is_empty() {
+                    self.censor_rects.clear();
+                    self.invalidate();
+                }
+            }
+            UiAction::ClickCensorApply => self.apply_censor(),
+            UiAction::ClickCensorCancel => self.close_censor(),
         }
     }
 
@@ -2514,6 +2657,54 @@ impl AppState {
                 AppendMenuW(root, MF_POPUP, zoom_sub as usize, lbl.as_ptr());
             }
 
+            // Smart Notification Sound & Privacy submenu
+            let notif_sub = CreatePopupMenu();
+            if !notif_sub.is_null() {
+                append_checked_item(
+                    notif_sub,
+                    NOTIF_SOUND_CHIME,
+                    "Nada Lembut WhatsLite (0 KB Aset)",
+                    self.appearance.notif_sound == NotifSoundKind::SoftChime,
+                );
+                append_checked_item(
+                    notif_sub,
+                    NOTIF_SOUND_SYSTEM,
+                    "Suara Bawaan Windows",
+                    self.appearance.notif_sound == NotifSoundKind::System,
+                );
+                let wav_lbl = self
+                    .appearance
+                    .notif_wav_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(|n| format!("File .wav Custom ({n})..."))
+                    .unwrap_or_else(|| "Pilih File .wav Custom...".to_owned());
+                append_checked_item(
+                    notif_sub,
+                    NOTIF_SOUND_CUSTOM,
+                    &wav_lbl,
+                    self.appearance.notif_sound == NotifSoundKind::CustomWav,
+                );
+                append_checked_item(
+                    notif_sub,
+                    NOTIF_SOUND_OFF,
+                    "Mati (Senyap)",
+                    self.appearance.notif_sound == NotifSoundKind::Off,
+                );
+                AppendMenuW(notif_sub, MF_SEPARATOR, 0, std::ptr::null());
+                append_menu_item(notif_sub, NOTIF_SOUND_TEST, "▶ Tes Suara Notifikasi");
+                AppendMenuW(notif_sub, MF_SEPARATOR, 0, std::ptr::null());
+                append_checked_item(
+                    notif_sub,
+                    NOTIF_HIDE_PREVIEW,
+                    "Sembunyikan Isi Pesan di Notifikasi (Privasi)",
+                    self.appearance.hide_notif_preview,
+                );
+                let lbl = to_wide("Suara Notifikasi");
+                AppendMenuW(root, MF_POPUP, notif_sub as usize, lbl.as_ptr());
+            }
+
             AppendMenuW(root, MF_SEPARATOR, 0, std::ptr::null());
             if is_connected {
                 append_menu_item(root, SETTINGS_LOGOUT, "Putuskan Tautan (Keluar)");
@@ -2617,6 +2808,64 @@ impl AppState {
             THEME_ZOOM_IN => self.adjust_zoom(10),
             THEME_ZOOM_OUT => self.adjust_zoom(-10),
             THEME_ZOOM_RESET => self.adjust_zoom(0),
+            NOTIF_SOUND_CHIME => {
+                self.appearance.notif_sound = NotifSoundKind::SoftChime;
+                self.save_appearance_and_apply();
+                crate::audio::play_notification_sound(NotifSoundKind::SoftChime, None);
+            }
+            NOTIF_SOUND_SYSTEM => {
+                self.appearance.notif_sound = NotifSoundKind::System;
+                self.save_appearance_and_apply();
+                crate::audio::play_notification_sound(NotifSoundKind::System, None);
+            }
+            NOTIF_SOUND_CUSTOM => {
+                if let Some(wav) = dialogs::pick_notification_wav(self.hwnd) {
+                    self.appearance.notif_sound = NotifSoundKind::CustomWav;
+                    self.appearance.notif_wav_path = Some(wav.clone());
+                    self.save_appearance_and_apply();
+                    crate::audio::play_notification_sound(
+                        NotifSoundKind::CustomWav,
+                        Some(wav.as_path()),
+                    );
+                    self.notice = Some(("Suara notifikasi custom (.wav) diterapkan.".into(), false));
+                    self.invalidate();
+                }
+            }
+            NOTIF_SOUND_OFF => {
+                self.appearance.notif_sound = NotifSoundKind::Off;
+                self.save_appearance_and_apply();
+                self.notice = Some(("Suara notifikasi dimatikan (senyap).".into(), false));
+                self.invalidate();
+            }
+            NOTIF_SOUND_TEST => {
+                if self.appearance.notif_sound == NotifSoundKind::Off {
+                    self.notice = Some((
+                        "Suara notifikasi sedang mati — pilih Nada Lembut / Windows / .wav dulu."
+                            .into(),
+                        false,
+                    ));
+                    self.invalidate();
+                } else {
+                    crate::audio::play_notification_sound(
+                        self.appearance.notif_sound,
+                        self.appearance.notif_wav_path.as_deref(),
+                    );
+                }
+            }
+            NOTIF_HIDE_PREVIEW => {
+                self.appearance.hide_notif_preview = !self.appearance.hide_notif_preview;
+                self.save_appearance_and_apply();
+                self.notice = Some((
+                    if self.appearance.hide_notif_preview {
+                        "Mode Privasi Notifikasi aktif: isi pesan disembunyikan di balon Windows."
+                            .into()
+                    } else {
+                        "Pratinjau isi pesan di notifikasi Windows diaktifkan kembali.".into()
+                    },
+                    false,
+                ));
+                self.invalidate();
+            }
             THEME_RESET_ALL => {
                 self.appearance = AppearanceConfig::default();
                 self.d2d.clear_wallpaper_cache();
@@ -2963,6 +3212,13 @@ unsafe extern "system" fn wnd_proc(
             lightbox_pan: (0, 0),
             lightbox_drag: None,
             requested_avatars: HashSet::new(),
+            last_notif_sound: None,
+            last_notified_chat_jid: None,
+            censor_pending_idx: None,
+            censor_kind: CensorKind::BlackBox,
+            censor_rects: Vec::new(),
+            censor_drag_start: None,
+            censor_draft: None,
         });
         state.sync_child_controls();
         let ptr = Box::into_raw(state);
@@ -3051,7 +3307,9 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_APP_HOTKEY_ESCAPE => {
-            if state.lightbox_path.is_some() {
+            if state.censor_pending_idx.is_some() {
+                state.close_censor();
+            } else if state.lightbox_path.is_some() {
                 state.close_lightbox();
             } else if state.forward_target.is_some() {
                 state.handle_action(UiAction::ClickCloseForwardModal);
@@ -3226,6 +3484,21 @@ unsafe extern "system" fn wnd_proc(
             let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
             let alt = unsafe { GetKeyState(VK_MENU as i32) < 0 };
             let vk = wparam as u16;
+            if state.censor_pending_idx.is_some() {
+                if ctrl && vk == b'Z' as u16 {
+                    state.handle_action(UiAction::ClickCensorUndo);
+                    return 0;
+                }
+                if vk == VK_RETURN {
+                    state.apply_censor();
+                    return 0;
+                }
+                if vk == VK_ESCAPE {
+                    state.close_censor();
+                    return 0;
+                }
+                return 0;
+            }
             if ctrl && vk == b'C' as u16 && state.lightbox_path.is_some() {
                 state.handle_action(UiAction::ClickLightboxCopy);
                 return 0;
@@ -3289,6 +3562,24 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEMOVE => {
             let (x, y) = unpack_point(lparam);
+            if let Some((sx, sy)) = state.censor_drag_start
+                && state.censor_pending_idx.is_some()
+            {
+                let r = state.layout.censor_img_rect;
+                let iw = (r.right - r.left).max(1) as f32;
+                let ih = (r.bottom - r.top).max(1) as f32;
+                let nx = ((x - r.left) as f32 / iw).clamp(0.0, 1.0);
+                let ny = ((y - r.top) as f32 / ih).clamp(0.0, 1.0);
+                state.censor_draft = Some(CensorRect {
+                    x0: sx,
+                    y0: sy,
+                    x1: nx,
+                    y1: ny,
+                    kind: state.censor_kind,
+                });
+                state.invalidate();
+                return 0;
+            }
             if let Some((sx, sy, ox, oy)) = state.lightbox_drag
                 && state.lightbox_path.is_some()
             {
@@ -3344,6 +3635,12 @@ unsafe extern "system" fn wnd_proc(
                                 | UiAction::ClickLightboxSave
                                 | UiAction::ClickLightboxOpenExternal
                                 | UiAction::ClickCloseLightbox
+                                | UiAction::ClickCensorPending(_)
+                                | UiAction::SetCensorKind(_)
+                                | UiAction::ClickCensorUndo
+                                | UiAction::ClickCensorClear
+                                | UiAction::ClickCensorApply
+                                | UiAction::ClickCensorCancel
                         )
                 });
             let new_hover = if !state.show_pairing_screen()
@@ -3397,6 +3694,23 @@ unsafe extern "system" fn wnd_proc(
                 .copied()
             {
                 state.handle_action(hit.action);
+            } else if state.censor_pending_idx.is_some()
+                && pt_in_rect(x, y, state.layout.censor_img_rect)
+            {
+                let r = state.layout.censor_img_rect;
+                let iw = (r.right - r.left).max(1) as f32;
+                let ih = (r.bottom - r.top).max(1) as f32;
+                let nx = ((x - r.left) as f32 / iw).clamp(0.0, 1.0);
+                let ny = ((y - r.top) as f32 / ih).clamp(0.0, 1.0);
+                state.censor_drag_start = Some((nx, ny));
+                state.censor_draft = Some(CensorRect {
+                    x0: nx,
+                    y0: ny,
+                    x1: nx,
+                    y1: ny,
+                    kind: state.censor_kind,
+                });
+                state.invalidate();
             } else if state.lightbox_path.is_some()
                 && pt_in_rect(x, y, state.layout.lightbox_viewport)
             {
@@ -3409,6 +3723,14 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_LBUTTONUP => {
+            if state.censor_drag_start.take().is_some()
+                && let Some(draft) = state.censor_draft.take()
+            {
+                if (draft.x1 - draft.x0).abs() >= 0.008 && (draft.y1 - draft.y0).abs() >= 0.008 {
+                    state.censor_rects.push(draft);
+                }
+                state.invalidate();
+            }
             state.lightbox_drag = None;
             0
         }
@@ -3539,7 +3861,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TRAY_CALLBACK => {
             let ev = (lparam & 0xFFFF) as u32;
-            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+            if ev == NIN_BALLOONUSERCLICK {
+                state.restore_from_tray();
+                if let Some(jid) = state.last_notified_chat_jid.clone() {
+                    state.open_chat(jid);
+                }
+            } else if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                 state.restore_from_tray();
             } else if ev == WM_RBUTTONUP {
                 state.show_tray_menu();
@@ -3555,6 +3882,10 @@ unsafe extern "system" fn wnd_proc(
                 .as_ref()
                 .map(|(_, _, p)| p.as_str())
                 .unwrap_or("");
+            let censor_path = state
+                .censor_pending_idx
+                .and_then(|i| state.pending_files.get(i))
+                .map(|f| f.path.as_path());
             let paint_state = PaintState {
                 width: state.width,
                 height: state.height,
@@ -3607,6 +3938,10 @@ unsafe extern "system" fn wnd_proc(
                 lightbox_path: state.lightbox_path.as_deref(),
                 lightbox_zoom: state.lightbox_zoom,
                 lightbox_pan: state.lightbox_pan,
+                censor_path,
+                censor_kind: state.censor_kind,
+                censor_rects: &state.censor_rects,
+                censor_draft: state.censor_draft,
             };
             paint_window(hdc, &mut state.d2d, &paint_state, &mut state.layout);
             unsafe { EndPaint(hwnd, &ps) };
