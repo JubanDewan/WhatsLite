@@ -88,7 +88,7 @@
 - **Pemutar Voice Note Inline (`▶` + `1x / 1.5x / 2x`):** Memutar pesan suara `.ogg` (Opus) langsung di dalam bubble chat tanpa aplikasi eksternal! Menggunakan decoder **pure-Rust** (`ogg` + `mousiki`, **0 DLL eksternal**) dan API audio bawaan Windows (`winmm.dll` / `waveOut`) pada thread transien dengan perubahan kecepatan **`1x` / `1.5x` / `2x`** yang menjaga nada suara (*pitch-preserving OLA*). Saat berhenti, buffer PCM langsung dibebaskan (**0 KB RAM** &amp; **0% CPU**).
 - **Simpan &amp; Kirim Stiker Favorit (`★ Stiker`):** Klik kanan stiker apa pun di chat → **Simpan ke Stiker Favorit ★**, lalu kirim kembali kapan saja lewat tombol **`☺` → tab `★ Stiker`** (klik kanan stiker di picker untuk menghapus).
 - **Teruskan Pesan (*Forward*) &amp; Pesan Berbintang (`⭐`):** Klik kanan pesan → **Bintangi pesan ⭐** (sinkron dengan HP) dan lihat seluruh pesan berbintang lewat chip filter **`⭐`** di sidebar; atau pilih **Teruskan pesan...** untuk mengirim ulang ke chat/grup lain melalui modal pemilih target.
-- **Avatar / Foto Profil Kontak &amp; Grup di Sidebar &amp; Header:** Diambil secara malas (*lazy-fetch*), disimpan di disk lokal, dan dirender melingkar halus lewat cache LRU terpisah maks. **32 avatar** (`48×48` px, total hanya **~290 KB RAM**), dengan fallback lingkaran inisial warna-warni — langsung dilepas saat ke System Tray.
+- **Avatar / Foto Profil Kontak &amp; Grup di Sidebar &amp; Header:** Diambil secara malas (*lazy-fetch*), disimpan di disk lokal, dan dirender melingkar halus lewat cache LRU terpisah maks. **20 avatar** (`36×36` px, total hanya **~103 KB RAM**), dengan fallback lingkaran inisial warna-warni — langsung dilepas saat minimize atau masuk System Tray.
 - **Kartu Polling Grup (*Poll* + Vote), Lokasi, &amp; Kontak (`vCard`):**
   - **Polling:** Tampil sebagai kartu interaktif dengan bilah progres &amp; jumlah suara — klik opsi untuk memberikan/mengubah suara langsung (`client.polls().vote_raw`) lengkap dengan dekripsi suara masuk secara real-time.
   - **Lokasi (`📍`):** Menampilkan nama tempat, alamat/koordinat, dan tombol aman **Buka di Google Maps ↗**.
@@ -112,11 +112,11 @@ Diukur langsung pada rilis **WhatsLite v0.6.0** (`x86_64-pc-windows-gnu`, `opt-l
 | :--- | :--- | :--- |
 | **Ukuran Installer** | **5,10 MB** (`WhatsLite-Setup-0.6.0.exe`) | ~80 – 150 MB |
 | **Ukuran Binary `.exe`** | **10,39 MB** (tunggal, portabel) | ~200 – 450 MB terpasang |
-| **Konsumsi RAM Aktif (Private)** | **~14,2 MB** *(+~0,3 MB avatar cache 32 slot; Lightbox 1 bitmap dilepas saat tutup)* | ~300 – 700+ MB |
-| **Working Set saat di System Tray** | **~11,6 MB** *(Auto-Trim + lepas cache thumbnail, avatar, wallpaper &amp; Lightbox)* | ~150 – 400+ MB |
+| **Konsumsi RAM Aktif (Commit / Working Set)** | **~14 MB** Commit · **Auto-Trim otomatis** pasca-sync, saat diam, minimize &amp; Tray | ~300 – 700+ MB |
+| **Working Set saat Minimize / System Tray** | **~2 – 6 MB** *(lepas seluruh cache bitmap + `PRAGMA shrink_memory` + `HeapCompact`)* | ~150 – 400+ MB |
 | **Konsumsi CPU saat Idle** | **0%** (event-driven `GetMessageW`, thread audio 0 saat berhenti) | 1 – 5% |
 | **Dependensi DLL Eksternal** | **0** (hanya DLL bawaan Windows, termasuk `winmm.dll`) | Bundel Chromium + Node.js |
-| **Cache Bitmap Aktif** | Maks. **8** thumbnail + **32** avatar (`48×48`, ~294 KB) + **1** wallpaper + **1** Lightbox | Tidak dibatasi / browser heap |
+| **Cache Bitmap &amp; DB Aktif** | Maks. **5** thumbnail + **20** avatar (`36×36`, ~103 KB) + **1** wallpaper (`960×600`) + SQLite **512 KB** | Tidak dibatasi / browser heap |
 
 ---
 
@@ -178,7 +178,7 @@ Buka **Settings → Installed Apps → WhatsLite → Uninstall** (atau jalankan 
 
 ### Menjalankan Tes &amp; Build Aplikasi
 ```powershell
-# Jalankan seluruh unit test (27 test offline)
+# Jalankan seluruh unit test (28 test offline)
 cargo test
 
 # Build executable rilis teroptimasi -> target\release\whatslite.exe

@@ -44,10 +44,10 @@ use crate::richtext::{RichText, SpanKind};
 use crate::ui::theme::{Palette, to_wide};
 use crate::ui::wic;
 
-/// Strict upper bound on decoded thumbnail bitmaps kept in RAM (5–10 range requested by user).
-pub const MAX_THUMB_CACHE: usize = 8;
-/// Strict upper bound on circular sidebar avatars in RAM (32 * 48x48 * 4 ≈ 294 KB total).
-pub const MAX_AVATAR_CACHE: usize = 32;
+/// Strict upper bound on decoded thumbnail bitmaps kept in RAM.
+pub const MAX_THUMB_CACHE: usize = 5;
+/// Strict upper bound on circular sidebar avatars in RAM (20 * 36x36 * 4 ≈ 103 KB total).
+pub const MAX_AVATAR_CACHE: usize = 20;
 
 #[derive(Clone, Copy, Debug)]
 pub enum TextStyle {
@@ -351,7 +351,7 @@ impl D2dRenderer {
         if self.failed_wallpaper.as_deref() == Some(path) {
             return false;
         }
-        let Some(decoded) = wic::decode_thumbnail(path, 1280, 800) else {
+        let Some(decoded) = wic::decode_thumbnail(path, 960, 600) else {
             self.wallpaper = None;
             self.failed_wallpaper = Some(path.to_path_buf());
             return false;
@@ -455,7 +455,7 @@ impl D2dRenderer {
         if self.failed_lightbox.as_deref() == Some(path) {
             return false;
         }
-        let Some(decoded) = wic::decode_thumbnail(path, 1920, 1200) else {
+        let Some(decoded) = wic::decode_thumbnail(path, 1600, 1000) else {
             self.lightbox = None;
             self.failed_lightbox = Some(path.to_path_buf());
             return false;
@@ -799,7 +799,7 @@ impl<'a> FrameCanvas<'a> {
         if dw <= 0 || dh <= 0 {
             return false;
         }
-        let Some(idx) = self.renderer.get_or_load_avatar_index(path, 48) else {
+        let Some(idx) = self.renderer.get_or_load_avatar_index(path, 36) else {
             return false;
         };
         let entry = &self.renderer.avatars[idx];

@@ -302,10 +302,10 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8], out_path: &Path)
     Ok(())
 }
 
-/// Resizes an arbitrary user wallpaper image (JPG/PNG/WebP/BMP) down to at most `1280x800`
-/// and saves a fast-loading PNG cache so startup & RAM stay ultra-lightweight (~2-4 MB max).
+/// Resizes an arbitrary user wallpaper image (JPG/PNG/WebP/BMP) down to at most `960x600`
+/// and saves a fast-loading PNG cache so startup & RAM stay ultra-lightweight (~2.3 MB max).
 pub fn prepare_wallpaper_cache(src: &Path, dst_png: &Path) -> Result<(), String> {
-    let decoded = decode_thumbnail(src, 1280, 800)
+    let decoded = decode_thumbnail(src, 960, 600)
         .ok_or_else(|| "Gagal membaca file gambar wallpaper (format tidak didukung).".to_owned())?;
     encode_bgra_to_png(decoded.width, decoded.height, &decoded.pixels, dst_png)
 }

@@ -12,7 +12,7 @@ use windows_sys::Win32::System::DataExchange::{
     SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    GMEM_MOVEABLE, GetProcessHeap, GlobalAlloc, GlobalLock, GlobalUnlock, HeapCompact,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -313,10 +313,14 @@ pub fn flash_taskbar_once(hwnd: HWND) {
     }
 }
 
-/// Hints Windows to trim unused pages from the process working set when minimized to System Tray,
-/// dropping idle background RAM down to ~3-6 MB.
+/// Compacts the process default heap and hints Windows to trim unused pages from the working set,
+/// dropping idle & post-sync RAM dramatically without touching active app state.
 pub fn trim_working_set() {
     unsafe {
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            let _ = HeapCompact(heap, 0);
+        }
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }

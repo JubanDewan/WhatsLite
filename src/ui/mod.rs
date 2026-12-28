@@ -91,6 +91,8 @@ const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
 const ID_TIMER_TYPING: usize = 1;
 const ID_TIMER_HIGHLIGHT: usize = 2;
+const ID_TIMER_TRIM: usize = 3;
+const SIZE_MINIMIZED: usize = 1;
 const TYPING_TTL: Duration = Duration::from_secs(12);
 const COMPOSING_THROTTLE: Duration = Duration::from_secs(4);
 
@@ -335,6 +337,7 @@ impl AppState {
                     if matches!(state, LinkState::Connected { .. }) {
                         self.force_offline_view = false;
                         self.want_pairing_view = false;
+                        self.schedule_idle_trim(4000);
                     }
                     self.link = state;
                     need_layout = true;
@@ -650,6 +653,9 @@ impl AppState {
                     self.d2d.clear_wallpaper_cache();
                     self.apply_theme_and_fonts();
                 }
+                UiEvent::TrimMemoryHint => {
+                    self.schedule_idle_trim(3500);
+                }
                 UiEvent::OpenChatRequested(jid) => {
                     self.new_chat_open = false;
                     set_edit_text(self.newchat_edit, "");
@@ -874,10 +880,12 @@ impl AppState {
         self.set_composer_text_silently(&restored_draft);
         self.active_chat = Some(jid.clone());
         self.messages.clear();
+        self.messages.shrink_to_fit();
         self.has_more_messages = false;
         self.loading_older = false;
         self.msg_scroll = 0;
         self.reply_to = None;
+        self.schedule_idle_trim(5000);
         self.backend.send(BackendCmd::LoadMessages {
             chat_jid: jid.clone(),
             before_ts: None,
@@ -989,6 +997,7 @@ impl AppState {
         self.info_scroll = 0;
         self.chat_info = None;
         self.sync_child_controls();
+        self.schedule_idle_trim(2000);
         self.invalidate();
     }
 
@@ -1014,10 +1023,40 @@ impl AppState {
         self.lightbox_drag = None;
         self.d2d.clear_lightbox_cache();
         self.sync_child_controls();
+        self.schedule_idle_trim(1500);
         if self.active_chat.is_some() {
             unsafe { SetFocus(self.composer_edit) };
         }
         self.invalidate();
+    }
+
+    fn schedule_idle_trim(&self, delay_ms: u32) {
+        unsafe {
+            SetTimer(self.hwnd, ID_TIMER_TRIM, delay_ms, None);
+        }
+    }
+
+    fn trim_idle_memory(&mut self, release_bitmaps: bool) {
+        if release_bitmaps {
+            self.d2d.clear_thumb_cache();
+            self.d2d.clear_avatar_cache();
+            self.d2d.clear_wallpaper_cache();
+            self.d2d.clear_lightbox_cache();
+        }
+        if self.chat_filter != ChatFilter::Starred && self.starred_hits.is_some() {
+            self.starred_hits = None;
+        }
+        if self.messages.capacity() > self.messages.len().saturating_add(32) {
+            self.messages.shrink_to_fit();
+        }
+        if self.layout.hits.capacity() > self.layout.hits.len().saturating_add(64) {
+            self.layout.hits.shrink_to_fit();
+        }
+        if self.layout.bubbles.capacity() > self.layout.bubbles.len().saturating_add(64) {
+            self.layout.bubbles.shrink_to_fit();
+        }
+        self.backend.send(BackendCmd::TrimMemory);
+        dialogs::trim_working_set();
     }
 
     fn start_voice_playback(&mut self, chat_jid: String, msg_id: String, path: PathBuf) {
@@ -1097,6 +1136,7 @@ impl AppState {
         self.gallery_items.clear();
         self.gallery_items.shrink_to_fit();
         self.sync_child_controls();
+        self.schedule_idle_trim(2000);
         self.invalidate();
     }
 
@@ -1388,12 +1428,8 @@ impl AppState {
         unsafe {
             ShowWindow(self.hwnd, SW_HIDE);
         }
-        // Release GPU/WIC bitmaps and trim Windows working set so background Tray RAM drops to ~3-6 MB.
-        self.d2d.clear_thumb_cache();
-        self.d2d.clear_avatar_cache();
-        self.d2d.clear_wallpaper_cache();
-        self.d2d.clear_lightbox_cache();
-        dialogs::trim_working_set();
+        // Release GPU/WIC bitmaps, shrink SQLite page cache, and trim Windows working set.
+        self.trim_idle_memory(true);
     }
 
     fn send_composer(&mut self) {
@@ -2949,6 +2985,10 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_SIZE => {
+            if wparam == SIZE_MINIMIZED {
+                state.trim_idle_memory(true);
+                return 0;
+            }
             state.width = (lparam & 0xFFFF) as i16 as i32;
             state.height = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             state.sync_child_controls();
@@ -3122,6 +3162,11 @@ unsafe extern "system" fn wnd_proc(
                 }
                 state.highlight_msg_id = None;
                 state.invalidate();
+            } else if wparam == ID_TIMER_TRIM {
+                unsafe {
+                    KillTimer(hwnd, ID_TIMER_TRIM);
+                }
+                state.trim_idle_memory(false);
             }
             0
         }
@@ -3580,6 +3625,7 @@ unsafe extern "system" fn wnd_proc(
             }
             unsafe {
                 KillTimer(hwnd, ID_TIMER_HIGHLIGHT);
+                KillTimer(hwnd, ID_TIMER_TRIM);
             }
             state.clear_pending_files(true);
             // Free subclass metadata on child EDIT controls cleanly before dropping AppState.

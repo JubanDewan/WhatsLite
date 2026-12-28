@@ -896,6 +896,11 @@ impl Worker {
                     let _ = db.save_appearance(&cfg);
                 }
             }
+            BackendCmd::TrimMemory => {
+                if let Some(db) = &self.archive {
+                    db.shrink_memory();
+                }
+            }
             BackendCmd::ReconnectIfNeeded => {
                 if !self.demo && !self.connected && !self.logged_out {
                     self.emit(UiEvent::StatusNotice(
@@ -1312,7 +1317,11 @@ impl Worker {
                 self.emit(UiEvent::ContactsUpdated);
             }
             E::OfflineSyncCompleted(_) => {
+                if let Some(db) = &self.archive {
+                    db.shrink_memory();
+                }
                 self.emit_chats("");
+                self.emit(UiEvent::TrimMemoryHint);
             }
             _ => {}
         }
@@ -1537,10 +1546,12 @@ impl Worker {
                         }
                         Ok(())
                     });
+                    db.shrink_memory();
                 }
                 self.emit_chats("");
                 self.emit(UiEvent::ContactsUpdated);
                 self.resolve_unnamed_groups();
+                self.emit(UiEvent::TrimMemoryHint);
             }
             InternalMsg::HistoryParsed(Err(err)) => {
                 log::warn!("history chunk gagal diparsing: {err}");
@@ -1684,8 +1695,12 @@ impl Worker {
                 {
                     let _ = db.set_meta("contacts_synced_v2", "complete");
                 }
+                if let Some(db) = &self.archive {
+                    db.shrink_memory();
+                }
                 self.emit_chats("");
                 self.emit(UiEvent::ContactsUpdated);
+                self.emit(UiEvent::TrimMemoryHint);
             }
             InternalMsg::NeedRelink {
                 gen_id,

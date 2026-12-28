@@ -39,7 +39,8 @@ impl Archive {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -2000;
+             PRAGMA cache_size = -512;
+             PRAGMA mmap_size = 0;
              PRAGMA foreign_keys = ON;
 
              CREATE TABLE IF NOT EXISTS meta (
@@ -356,6 +357,11 @@ impl Archive {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    /// Asks SQLite to release as much cached page memory as possible back to the allocator.
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
     }
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {

@@ -496,6 +496,7 @@ pub enum BackendCmd {
     },
     OpenSelfChat,
     SaveAppearance(AppearanceConfig),
+    TrimMemory,
     ReconnectIfNeeded,
     PairWithPhone {
         phone: String,
@@ -594,6 +595,7 @@ pub enum UiEvent {
         path: PathBuf,
     },
     AppearanceLoaded(AppearanceConfig),
+    TrimMemoryHint,
     OpenChatRequested(String),
     StatusNotice(String),
     Error(String),
