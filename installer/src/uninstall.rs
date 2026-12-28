@@ -12,8 +12,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use common::{
-    app_data_dir, close_running_whatslite, delete_uninstall_entry, desktop_shortcut,
-    set_autostart, start_menu_shortcut, to_wide,
+    app_data_dir, close_running_whatslite, delete_uninstall_entry, delete_whatsapp_protocol,
+    desktop_shortcut, set_autostart, start_menu_shortcut, to_wide,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -81,6 +81,7 @@ fn main() {
         }
 
         set_autostart(&app_exe, false);
+        delete_whatsapp_protocol();
         delete_uninstall_entry();
 
         if should_remove_data

@@ -28,11 +28,14 @@ fn main() {
     log::set_max_level(log::LevelFilter::Warn);
 
     let mut demo = false;
+    let mut start_in_background = false;
     let mut data_dir: Option<PathBuf> = None;
+    let mut open_target: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--demo" => demo = true,
+            "--background" | "--tray" => start_in_background = true,
             "--data-dir" => {
                 if let Some(p) = args.next() {
                     data_dir = Some(PathBuf::from(p));
@@ -40,24 +43,48 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "WhatsLite — Klien WhatsApp Native Ringan\n\n\
+                    "WhatsLite v1.0.0 — Klien WhatsApp Native Ringan\n\n\
                      Penggunaan:\n  \
-                     whatslite [--demo] [--data-dir <folder>]\n\n\
+                     whatslite [--background] [--demo] [--data-dir <folder>] [<nomor | wa.me | whatsapp://>]\n\n\
                      Opsi:\n  \
+                     --background        Mulai diam-diam di System Tray (hemat RAM)\n  \
                      --demo              Jalankan mode demo offline tanpa koneksi WhatsApp\n  \
                      --data-dir <folder> Gunakan folder penyimpanan lokal khusus"
                 );
                 return;
             }
+            other if !other.starts_with('-') => {
+                if open_target.is_none() {
+                    open_target = Some(other.to_owned());
+                }
+            }
             _ => {}
         }
+    }
+
+    // Explicit deep link / phone argument always surfaces the window so the user sees the chat.
+    if open_target.is_some() {
+        start_in_background = false;
     }
 
     let dir = data_dir.unwrap_or_else(default_data_dir);
 
     #[cfg(windows)]
     {
-        if let Err(err) = whatslite::ui::run(dir, demo) {
+        // Enforce single instance for live sessions: clicking shortcut or wa.me/whatsapp:// focuses existing window.
+        let _instance_guard = if !demo {
+            match whatslite::ui::tray::acquire_single_instance_or_activate(
+                &dir,
+                open_target.as_deref(),
+            ) {
+                Some(guard) => Some(guard),
+                None => return,
+            }
+        } else {
+            None
+        };
+
+        if let Err(err) = whatslite::ui::run(dir, demo, start_in_background, open_target) {
             eprintln!("WhatsLite gagal dimulai: {err:#}");
             std::process::exit(1);
         }
@@ -65,7 +92,7 @@ fn main() {
 
     #[cfg(not(windows))]
     {
-        let _ = (dir, demo);
+        let _ = (dir, demo, start_in_background, open_target);
         eprintln!("WhatsLite GUI ditargetkan khusus untuk Windows (Win32 native).");
         std::process::exit(1);
     }

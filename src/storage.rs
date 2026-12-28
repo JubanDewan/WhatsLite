@@ -1269,6 +1269,12 @@ impl Archive {
             .ok()
             .flatten()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let close_to_tray = self
+            .get_meta("ui_close_to_tray")
+            .ok()
+            .flatten()
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
         AppearanceConfig {
             theme_mode,
             accent_rgb,
@@ -1279,6 +1285,7 @@ impl Archive {
             notif_sound,
             notif_wav_path,
             hide_notif_preview,
+            close_to_tray,
         }
     }
 
@@ -1308,6 +1315,10 @@ impl Archive {
         self.set_meta(
             "ui_hide_notif_preview",
             if cfg.hide_notif_preview { "1" } else { "0" },
+        )?;
+        self.set_meta(
+            "ui_close_to_tray",
+            if cfg.close_to_tray { "1" } else { "0" },
         )?;
         Ok(())
     }
@@ -1747,6 +1758,110 @@ impl Archive {
         let me_jid = self.get_meta("me_jid").ok().flatten().unwrap_or_default();
         self.attach_polls(&mut rows_vec, &me_jid);
         Ok((rows_vec, has_more))
+    }
+
+    /// Returns the oldest archived message `(id, from_me, ts)` in `chat_jid` to anchor
+    /// an on-demand history sync request (`fetch_message_history`) to the primary phone.
+    pub fn oldest_message_anchor(&self, chat_jid: &str) -> Result<Option<(String, bool, i64)>> {
+        self.conn
+            .query_row(
+                "SELECT id, from_me, ts FROM messages
+                 WHERE chat_jid = ?1 AND ts > 0
+                 ORDER BY ts ASC, rowid ASC LIMIT 1",
+                params![chat_jid],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0, row.get::<_, i64>(2)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Loads chronological messages from slightly before `target_msg_id` up to the latest message
+    /// (capped at `max_rows` to protect RAM) so Jump-to-Quoted works across paginated history.
+    pub fn load_messages_until_id(
+        &self,
+        chat_jid: &str,
+        target_msg_id: &str,
+        max_rows: usize,
+    ) -> Result<Option<(Vec<ChatMessage>, bool)>> {
+        let Some(target_ts): Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT ts FROM messages WHERE chat_jid = ?1 AND id = ?2 LIMIT 1",
+                params![chat_jid, target_msg_id],
+                |row| row.get(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let newer_or_eq: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE chat_jid = ?1 AND ts >= ?2",
+            params![chat_jid, target_ts],
+            |row| row.get(0),
+        )?;
+        // Include up to 10 context messages older than target_ts, bounded by max_rows.
+        let want = ((newer_or_eq.max(1) as usize) + 10).min(max_rows.clamp(40, 400));
+        let (mut msgs, has_more) = self.load_messages(chat_jid, None, want)?;
+        // If target is deeper than max_rows from newest, load a centered window around target_ts.
+        if !msgs.iter().any(|m| m.id == target_msg_id) {
+            let select_cols = message_select_sql();
+            let half = (max_rows.clamp(40, 200) / 2) as i64;
+            let mut before_rows = Vec::new();
+            let sql_before = format!(
+                "{select_cols} WHERE m.chat_jid = ?1 AND m.ts <= ?2 ORDER BY m.ts DESC LIMIT ?3"
+            );
+            let mut stmt = self.conn.prepare(&sql_before)?;
+            for row in stmt.query_map(params![chat_jid, target_ts, half + 1], row_to_message)? {
+                before_rows.push(row?);
+            }
+            let has_older = before_rows.len() as i64 > half;
+            if has_older {
+                before_rows.truncate(half as usize);
+            }
+            before_rows.reverse();
+
+            let mut after_rows = Vec::new();
+            let sql_after = format!(
+                "{select_cols} WHERE m.chat_jid = ?1 AND m.ts > ?2 ORDER BY m.ts ASC LIMIT ?3"
+            );
+            let mut stmt2 = self.conn.prepare(&sql_after)?;
+            for row in stmt2.query_map(params![chat_jid, target_ts, half], row_to_message)? {
+                after_rows.push(row?);
+            }
+            before_rows.extend(after_rows);
+            let me_jid = self.get_meta("me_jid").ok().flatten().unwrap_or_default();
+            self.attach_polls(&mut before_rows, &me_jid);
+            msgs = before_rows;
+            return Ok(Some((msgs, has_older)));
+        }
+        Ok(Some((msgs, has_more)))
+    }
+
+    /// Clears local media/thumbnail path references on messages (keeping `raw_msg` intact so any
+    /// file can be re-downloaded on demand) after cache cleanup.
+    pub fn clear_cached_media_paths(&self) -> Result<usize> {
+        let changed = self.conn.execute(
+            "UPDATE messages SET media_path = NULL, thumb_path = NULL
+             WHERE media_path IS NOT NULL OR thumb_path IS NOT NULL",
+            [],
+        )?;
+        Ok(changed)
+    }
+
+    /// Clears cached avatar path references from all chats after avatar cache cleanup.
+    pub fn clear_cached_avatar_paths(&self) -> Result<usize> {
+        let changed = self.conn.execute(
+            "UPDATE chats SET avatar_path = NULL WHERE avatar_path IS NOT NULL",
+            [],
+        )?;
+        Ok(changed)
+    }
+
+    /// Checkpoints WAL and releases spare SQLite pages back to disk/OS.
+    pub fn checkpoint_and_shrink(&self) {
+        let _ = self.conn.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize; PRAGMA shrink_memory;",
+        );
     }
 
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<ChatMessage>> {
@@ -2739,9 +2854,64 @@ mod tests {
             notif_sound: NotifSoundKind::System,
             notif_wav_path: Some(PathBuf::from("ding.wav")),
             hide_notif_preview: true,
+            close_to_tray: false,
         };
         db.save_appearance(&cfg).unwrap();
         assert_eq!(db.load_appearance(), cfg);
+    }
+
+    #[test]
+    fn jump_to_quoted_and_oldest_anchor_and_cache_clear_work() {
+        let db = Archive::open_in_memory().unwrap();
+        let jid = "62899990001@s.whatsapp.net";
+        db.ensure_chat_exists(jid, "Tester").unwrap();
+        for i in 1..=65 {
+            let msg = ChatMessage {
+                id: format!("m-{i}"),
+                chat_jid: jid.into(),
+                sender_jid: jid.into(),
+                sender_name: "Tester".into(),
+                from_me: i % 2 == 0,
+                ts: 1_700_000_000 + i as i64 * 10,
+                kind: MessageKind::Text,
+                body: format!("Pesan ke-{i}"),
+                quote: None,
+                reactions: String::new(),
+                media: None,
+                status: MessageStatus::Read,
+                edited: false,
+                deleted: false,
+                view_once: false,
+                mentions_me: false,
+                starred: false,
+                forwarded: false,
+                poll: None,
+                location: None,
+                contact: None,
+            };
+            db.upsert_message(&msg, None, false).unwrap();
+        }
+        db.set_media_path(jid, "m-10", Path::new("media/sample.jpg"))
+            .unwrap();
+        db.set_chat_avatar(jid, Path::new("avatars/test.jpg"))
+            .unwrap();
+
+        let anchor = db.oldest_message_anchor(jid).unwrap().unwrap();
+        assert_eq!(anchor.0, "m-1");
+        assert!(!anchor.1);
+
+        // Normal page of 40 only covers m-26..=m-65; jumping to m-5 must expand window to include m-5!
+        let (page, has_more) = db.load_messages(jid, None, 40).unwrap();
+        assert!(has_more);
+        assert!(!page.iter().any(|m| m.id == "m-5"));
+
+        let (jumped, _) = db.load_messages_until_id(jid, "m-5", 200).unwrap().unwrap();
+        assert!(jumped.iter().any(|m| m.id == "m-5"));
+        assert!(db.load_messages_until_id(jid, "nonexistent", 200).unwrap().is_none());
+
+        assert_eq!(db.clear_cached_media_paths().unwrap(), 1);
+        assert_eq!(db.clear_cached_avatar_paths().unwrap(), 1);
+        db.checkpoint_and_shrink();
     }
 
     #[test]

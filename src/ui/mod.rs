@@ -18,6 +18,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     InvalidateRect, PAINTSTRUCT, ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
     SetTextColor, TRANSPARENT,
 };
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -37,10 +38,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE,
     SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
-    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_PASTE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
+    TranslateMessage, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CREATE,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_PASTE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETICON,
     WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN,
     WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
@@ -50,15 +51,17 @@ use crate::backend::BackendHandle;
 use crate::model::{
     AppearanceConfig, BackendCmd, CensorKind, CensorRect, ChatFilter, ChatInfoDetails, ChatMessage,
     ChatSummary, EditTarget, FavSticker, GalleryItem, GalleryTab, GroupMember, LinkState,
-    MessageKind, NotifSoundKind, PAGE_SIZE, PendingFile, PickerTab, Quote, ThemeMode,
-    TypingActivity, UiEvent, WallpaperKind, now_unix,
+    MessageKind, NotifSoundKind, PAGE_SIZE, PendingFile, PickerTab, Quote, StorageStats,
+    ThemeMode, TypingActivity, UiEvent, WallpaperKind, now_unix,
 };
 use crate::ui::d2d::D2dRenderer;
 use crate::ui::paint::{
     FrameLayout, PICKER_EMOJIS, PaintState, UiAction, compute_child_rects, paint_window, scale,
 };
 use crate::ui::theme::{ACCENT_PRESETS, GdiResources, Palette, to_wide};
-use crate::ui::tray::{NIN_BALLOONUSERCLICK, TrayIcon, WM_TRAY_CALLBACK};
+use crate::ui::tray::{
+    COPYDATA_OPEN_TARGET, NIN_BALLOONUSERCLICK, TrayIcon, WM_APP_FORCE_QUIT, WM_TRAY_CALLBACK,
+};
 
 const WM_APP_BACKEND: u32 = WM_APP + 1;
 const WM_APP_SEND: u32 = WM_APP + 3;
@@ -150,6 +153,11 @@ const SETTINGS_TOPMOST: u32 = 2260;
 const SETTINGS_TRAY: u32 = 2261;
 const SETTINGS_LOGOUT: u32 = 2262;
 const SETTINGS_RELINK: u32 = 2263;
+const SETTINGS_CLOSE_TO_TRAY: u32 = 2264;
+const SETTINGS_AUTOSTART: u32 = 2265;
+const SETTINGS_REGISTER_PROTO: u32 = 2266;
+const SETTINGS_STORAGE: u32 = 2267;
+const SETTINGS_QUIT: u32 = 2268;
 const NOTIF_SOUND_CHIME: u32 = 2270;
 const NOTIF_SOUND_SYSTEM: u32 = 2271;
 const NOTIF_SOUND_CUSTOM: u32 = 2272;
@@ -159,6 +167,7 @@ const NOTIF_HIDE_PREVIEW: u32 = 2275;
 
 const TRAY_OPEN: u32 = 3001;
 const TRAY_QUIT: u32 = 3002;
+const TRAY_HIDE: u32 = 3003;
 
 struct EditSubclassData {
     orig_proc: WNDPROC,
@@ -255,6 +264,15 @@ struct AppState {
     censor_rects: Vec<CensorRect>,
     censor_drag_start: Option<(f32, f32)>,
     censor_draft: Option<CensorRect>,
+    // v1.0.0 background mode, deep-link, history, HD & storage state
+    force_quit: bool,
+    loading_older_from_phone: bool,
+    pending_hd_mode: bool,
+    pending_scroll_to_msg_id: Option<String>,
+    pending_open_target: Option<String>,
+    storage_open: bool,
+    storage_stats: Option<StorageStats>,
+    storage_loading: bool,
 }
 
 impl AppState {
@@ -285,7 +303,7 @@ impl AppState {
             self.sidebar_hidden,
             self.inchat_search_open,
             self.new_chat_open,
-            self.gallery_open || self.info_open,
+            self.gallery_open || self.info_open || self.storage_open,
             modal_open,
         );
         // SAFETY: child HWNDs belong to this window and remain valid until WM_DESTROY.
@@ -355,14 +373,21 @@ impl AppState {
                         self.force_offline_view = false;
                         self.want_pairing_view = false;
                         self.schedule_idle_trim(4000);
+                        if let Some(target) = self.pending_open_target.take() {
+                            self.open_target_str(&target);
+                        }
                     }
                     self.link = state;
+                    self.update_tray_tooltip();
                     need_layout = true;
                 }
                 UiEvent::ChatsLoaded(chats) => {
                     self.chats = chats;
+                    self.update_tray_tooltip();
                     self.queue_visible_avatars();
-                    if self.active_chat.is_none()
+                    if let Some(target) = self.pending_open_target.take() {
+                        self.open_target_str(&target);
+                    } else if self.active_chat.is_none()
                         && !self.show_pairing_screen()
                         && let Some(first) = self.chats.first()
                     {
@@ -400,13 +425,13 @@ impl AppState {
                             }
                         }
                         if let Some(target_id) = self.pending_jump_msg_id.clone()
-                            && let Some(pos) = self.messages.iter().position(|m| m.id == target_id)
+                            && self.messages.iter().any(|m| m.id == target_id)
                         {
                             self.pending_jump_msg_id = None;
+                            self.pending_scroll_to_msg_id = Some(target_id.clone());
                             self.highlight_msg_id = Some(target_id);
-                            let _ = pos;
                             unsafe {
-                                SetTimer(self.hwnd, ID_TIMER_HIGHLIGHT, 1800, None);
+                                SetTimer(self.hwnd, ID_TIMER_HIGHLIGHT, 2000, None);
                             }
                         }
                         self.queue_visible_stickers();
@@ -695,6 +720,39 @@ impl AppState {
                     self.d2d.clear_wallpaper_cache();
                     self.apply_theme_and_fonts();
                 }
+                UiEvent::StorageStatsLoaded(stats) => {
+                    self.storage_stats = Some(stats);
+                    self.storage_loading = false;
+                    self.d2d.clear_thumb_cache();
+                    self.d2d.clear_avatar_cache();
+                    self.requested_avatars.clear();
+                }
+                UiEvent::HistorySynced {
+                    chat_jid,
+                    added_messages,
+                } => {
+                    self.loading_older_from_phone = false;
+                    if added_messages > 0
+                        && let Some(active) = self.active_chat.clone()
+                        && (chat_jid.is_none() || chat_jid.as_deref() == Some(active.as_str()))
+                    {
+                        let limit = (self.messages.len() + added_messages).clamp(PAGE_SIZE, 200);
+                        self.backend.send(BackendCmd::LoadMessages {
+                            chat_jid: active,
+                            before_ts: None,
+                            limit,
+                        });
+                    }
+                }
+                UiEvent::QuoteNotFoundInArchive { .. } => {
+                    self.pending_jump_msg_id = None;
+                    self.pending_scroll_to_msg_id = None;
+                    self.notice = Some((
+                        "Pesan asli belum ada di arsip lokal — klik 'Tarik riwayat lebih lama dari HP' di atas."
+                            .into(),
+                        false,
+                    ));
+                }
                 UiEvent::TrimMemoryHint => {
                     self.schedule_idle_trim(3500);
                 }
@@ -703,6 +761,27 @@ impl AppState {
                     set_edit_text(self.newchat_edit, "");
                     self.chat_filter = ChatFilter::All;
                     self.open_chat(jid);
+                    need_layout = true;
+                }
+                UiEvent::OpenChatWithDraft {
+                    chat_jid,
+                    prefill_text,
+                } => {
+                    self.new_chat_open = false;
+                    self.force_offline_view = false;
+                    set_edit_text(self.newchat_edit, "");
+                    self.chat_filter = ChatFilter::All;
+                    self.open_chat(chat_jid);
+                    if let Some(txt) = prefill_text
+                        && !txt.is_empty()
+                    {
+                        self.set_composer_text_silently(&txt);
+                        self.notice = Some((
+                            "Draf pesan dari tautan WhatsApp siap — tekan Enter untuk mengirim."
+                                .into(),
+                            false,
+                        ));
+                    }
                     need_layout = true;
                 }
                 UiEvent::StatusNotice(msg) => {
@@ -796,6 +875,7 @@ impl AppState {
         } else {
             self.pending_files.clear();
         }
+        self.pending_hd_mode = false;
     }
 
     fn remove_pending_file(&mut self, idx: usize) {
@@ -925,6 +1005,7 @@ impl AppState {
         self.messages.shrink_to_fit();
         self.has_more_messages = false;
         self.loading_older = false;
+        self.loading_older_from_phone = false;
         self.msg_scroll = 0;
         self.reply_to = None;
         self.schedule_idle_trim(5000);
@@ -995,6 +1076,10 @@ impl AppState {
             self.chat_info = None;
             self.info_scroll = 0;
         }
+        if self.storage_open {
+            self.storage_open = false;
+            self.storage_stats = None;
+        }
         self.gallery_open = true;
         self.gallery_scroll = 0;
         if let Some(chat_jid) = self.active_chat.clone() {
@@ -1021,6 +1106,10 @@ impl AppState {
             self.gallery_items.shrink_to_fit();
             self.gallery_scroll = 0;
         }
+        if self.storage_open {
+            self.storage_open = false;
+            self.storage_stats = None;
+        }
         self.info_open = true;
         self.info_scroll = 0;
         self.chat_info = None;
@@ -1040,6 +1129,114 @@ impl AppState {
         self.chat_info = None;
         self.sync_child_controls();
         self.schedule_idle_trim(2000);
+        self.invalidate();
+    }
+
+    fn open_storage_panel(&mut self) {
+        if self.show_pairing_screen() {
+            return;
+        }
+        if self.gallery_open {
+            self.gallery_open = false;
+            self.gallery_items.clear();
+            self.gallery_items.shrink_to_fit();
+            self.gallery_scroll = 0;
+        }
+        if self.info_open {
+            self.info_open = false;
+            self.chat_info = None;
+            self.info_scroll = 0;
+        }
+        self.storage_open = true;
+        self.storage_loading = true;
+        self.backend.send(BackendCmd::InspectStorage);
+        self.sync_child_controls();
+        self.invalidate();
+    }
+
+    fn close_storage_panel(&mut self) {
+        if !self.storage_open {
+            return;
+        }
+        self.storage_open = false;
+        self.storage_stats = None;
+        self.storage_loading = false;
+        self.sync_child_controls();
+        self.schedule_idle_trim(2000);
+        self.invalidate();
+    }
+
+    fn update_tray_tooltip(&self) {
+        let unread_total: u32 = self
+            .chats
+            .iter()
+            .filter(|c| !c.archived)
+            .map(|c| c.unread)
+            .sum();
+        let tip = match &self.link {
+            LinkState::Connected { .. } => {
+                if unread_total > 0 {
+                    format!("WhatsLite · {unread_total} pesan belum dibaca")
+                } else {
+                    "WhatsLite · Terhubung (berjalan di latar belakang)".into()
+                }
+            }
+            LinkState::Connecting => "WhatsLite · Menghubungkan...".into(),
+            LinkState::Disconnected(_) => "WhatsLite · Offline".into(),
+            LinkState::QrCode(_) | LinkState::PairingCode(_) | LinkState::LoggedOut => {
+                "WhatsLite · Menunggu tautan perangkat".into()
+            }
+        };
+        self.tray.set_tooltip(&tip);
+    }
+
+    fn open_target_str(&mut self, raw: &str) -> bool {
+        let Some(target) = crate::safety::parse_whatsapp_target(raw) else {
+            return false;
+        };
+        self.restore_from_tray();
+        self.backend.send(BackendCmd::OpenDeepLink {
+            phone: target.phone,
+            prefill_text: target.text,
+        });
+        true
+    }
+
+    fn handle_clicked_url(&mut self, url: &str) {
+        if crate::safety::is_whatsapp_chat_url(url) && self.open_target_str(url) {
+            return;
+        }
+        if !dialogs::open_url_safely(self.hwnd, url) {
+            self.notice = Some(("Tautan tidak valid atau diblokir.".into(), true));
+            self.invalidate();
+        }
+    }
+
+    fn mark_chat_unread_action(&mut self, chat_jid: String, unread: bool) {
+        if unread && self.active_chat.as_deref() == Some(chat_jid.as_str()) {
+            // Save current draft and step out of the active chat so it stays visibly unread.
+            if self.edit_target.is_none() {
+                let cur = read_edit_text(self.composer_edit);
+                if !cur.trim().is_empty() {
+                    self.drafts.insert(chat_jid.clone(), cur);
+                }
+            }
+            self.set_composer_text_silently("");
+            self.active_chat = None;
+            self.messages.clear();
+            self.close_chat_info();
+            self.close_gallery();
+            self.sync_child_controls();
+        }
+        self.backend.send(BackendCmd::SetChatUnread { chat_jid, unread });
+        self.notice = Some((
+            if unread {
+                "Chat ditandai belum dibaca.".into()
+            } else {
+                "Chat ditandai sudah dibaca.".into()
+            },
+            false,
+        ));
         self.invalidate();
     }
 
@@ -1584,13 +1781,17 @@ impl AppState {
                 self.set_composer_text_silently("");
             }
             let files: Vec<PendingFile> = self.pending_files.drain(..).collect();
+            let hd_mode = self.pending_hd_mode;
+            self.pending_hd_mode = false;
             self.clear_local_typing();
             for pf in files {
                 let file_caption = std::mem::take(&mut caption);
+                let as_document = hd_mode && pf.is_image;
                 self.backend.send(BackendCmd::SendFile {
                     chat_jid: chat_jid.clone(),
                     path: pf.path,
                     caption: file_caption,
+                    as_document,
                 });
             }
             self.notice = None;
@@ -1749,12 +1950,13 @@ impl AppState {
                 {
                     if let Some(pos) = self.messages.iter().position(|m| m.id == target_id) {
                         self.jump_to_message_index(pos);
-                    } else {
-                        self.notice = Some((
-                            "Pesan yang dikutip lebih lama — klik 'Muat pesan lebih lama' di atas."
-                                .into(),
-                            false,
-                        ));
+                    } else if let Some(chat_jid) = self.active_chat.clone() {
+                        self.pending_jump_msg_id = Some(target_id.clone());
+                        self.notice = Some(("Mencari pesan asli di arsip lokal...".into(), false));
+                        self.backend.send(BackendCmd::LoadMessagesAround {
+                            chat_jid,
+                            target_msg_id: target_id,
+                        });
                         self.invalidate();
                     }
                 }
@@ -1780,10 +1982,7 @@ impl AppState {
             UiAction::ActivateGalleryItem(idx) => {
                 if let Some(item) = self.gallery_items.get(idx).cloned() {
                     if let Some(url) = item.url {
-                        if !dialogs::open_url_safely(self.hwnd, &url) {
-                            self.notice = Some(("Tautan tidak valid atau diblokir.".into(), true));
-                            self.invalidate();
-                        }
+                        self.handle_clicked_url(&url);
                     } else if let Some(path) = item.local_path
                         && path.is_file()
                     {
@@ -1805,12 +2004,12 @@ impl AppState {
                 if let Some(msg_id) = self.gallery_items.get(idx).map(|i| i.msg_id.clone()) {
                     if let Some(pos) = self.messages.iter().position(|m| m.id == msg_id) {
                         self.jump_to_message_index(pos);
-                    } else {
-                        self.notice = Some((
-                            "Pesan lebih lama — klik 'Muat pesan lebih lama' di atas untuk melompat."
-                                .into(),
-                            false,
-                        ));
+                    } else if let Some(chat_jid) = self.active_chat.clone() {
+                        self.pending_jump_msg_id = Some(msg_id.clone());
+                        self.backend.send(BackendCmd::LoadMessagesAround {
+                            chat_jid,
+                            target_msg_id: msg_id,
+                        });
                         self.invalidate();
                     }
                 }
@@ -2115,6 +2314,64 @@ impl AppState {
             }
             UiAction::ClickCensorApply => self.apply_censor(),
             UiAction::ClickCensorCancel => self.close_censor(),
+            // v1.0.0 actions
+            UiAction::RequestOlderFromPhone => {
+                if !self.loading_older_from_phone
+                    && let Some(chat_jid) = self.active_chat.clone()
+                {
+                    self.loading_older_from_phone = true;
+                    self.backend
+                        .send(BackendCmd::RequestOlderHistory { chat_jid });
+                    self.invalidate();
+                }
+            }
+            UiAction::ClickCopyPairCode => {
+                if let LinkState::PairingCode(code) = &self.link {
+                    let formatted = if code.len() == 8 {
+                        format!("{}-{}", &code[..4], &code[4..])
+                    } else {
+                        code.clone()
+                    };
+                    dialogs::copy_to_clipboard(self.hwnd, &formatted);
+                    self.notice = Some((format!("Kode 8 digit ({formatted}) disalin."), false));
+                    self.invalidate();
+                }
+            }
+            UiAction::ClickBackToQr => {
+                self.backend.send(BackendCmd::CancelPairCode);
+                self.invalidate();
+            }
+            UiAction::ClickTogglePendingHd => {
+                self.pending_hd_mode = !self.pending_hd_mode;
+                self.notice = Some((
+                    if self.pending_hd_mode {
+                        "Mode HD (Asli) aktif: foto dikirim tanpa kompresi sebagai dokumen.".into()
+                    } else {
+                        "Mode Foto Standar aktif.".into()
+                    },
+                    false,
+                ));
+                self.invalidate();
+            }
+            UiAction::ClickCloseStorage => self.close_storage_panel(),
+            UiAction::ClickClearCache(scope) => {
+                self.storage_loading = true;
+                self.backend.send(BackendCmd::ClearCache(scope));
+                self.invalidate();
+            }
+            UiAction::ClickRefreshStorage => {
+                self.storage_loading = true;
+                self.backend.send(BackendCmd::InspectStorage);
+                self.invalidate();
+            }
+            UiAction::ClickOpenDataFolder => {
+                dialogs::open_folder_in_explorer(&self.data_dir);
+            }
+            UiAction::ClickInfoMarkUnread => {
+                if let Some(chat_jid) = self.active_chat.clone() {
+                    self.mark_chat_unread_action(chat_jid, true);
+                }
+            }
         }
     }
 
@@ -2523,10 +2780,7 @@ impl AppState {
                 chat_jid: chat.jid,
                 archived: !chat.archived,
             }),
-            CHAT_MENU_UNREAD => self.backend.send(BackendCmd::SetChatUnread {
-                chat_jid: chat.jid,
-                unread: chat.unread == 0,
-            }),
+            CHAT_MENU_UNREAD => self.mark_chat_unread_action(chat.jid, chat.unread == 0),
             _ => {}
         }
     }
@@ -2545,6 +2799,26 @@ impl AppState {
                 self.always_on_top,
             );
             append_menu_item(root, SETTINGS_TRAY, "Sembunyikan ke Tray (Ctrl+M)");
+            append_checked_item(
+                root,
+                SETTINGS_CLOSE_TO_TRAY,
+                "Tetap jalan di latar belakang saat ditutup (×)",
+                self.appearance.close_to_tray,
+            );
+            append_checked_item(
+                root,
+                SETTINGS_AUTOSTART,
+                "Jalankan di latar belakang saat Windows menyala",
+                dialogs::is_autostart_enabled(),
+            );
+            append_checked_item(
+                root,
+                SETTINGS_REGISTER_PROTO,
+                "Tangani tautan whatsapp:// di WhatsLite",
+                dialogs::is_whatsapp_protocol_registered(),
+            );
+            AppendMenuW(root, MF_SEPARATOR, 0, std::ptr::null());
+            append_menu_item(root, SETTINGS_STORAGE, "Penyimpanan & Bersihkan Cache...");
             AppendMenuW(root, MF_SEPARATOR, 0, std::ptr::null());
 
             // Tema & Warna submenu
@@ -2707,10 +2981,11 @@ impl AppState {
 
             AppendMenuW(root, MF_SEPARATOR, 0, std::ptr::null());
             if is_connected {
-                append_menu_item(root, SETTINGS_LOGOUT, "Putuskan Tautan (Keluar)");
+                append_menu_item(root, SETTINGS_LOGOUT, "Putuskan Tautan WhatsApp");
             } else {
-                append_menu_item(root, SETTINGS_RELINK, "Tautkan QR / Nomor HP");
+                append_menu_item(root, SETTINGS_RELINK, "Tautkan QR / Kode 8 Digit");
             }
+            append_menu_item(root, SETTINGS_QUIT, "Keluar dari WhatsLite");
 
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
@@ -2730,6 +3005,60 @@ impl AppState {
         match choice {
             SETTINGS_TOPMOST => self.toggle_always_on_top(),
             SETTINGS_TRAY => self.hide_to_tray(),
+            SETTINGS_CLOSE_TO_TRAY => {
+                self.appearance.close_to_tray = !self.appearance.close_to_tray;
+                self.save_appearance_and_apply();
+                self.notice = Some((
+                    if self.appearance.close_to_tray {
+                        "Mode Latar Belakang aktif: tombol × akan menyembunyikan WhatsLite ke Tray."
+                            .into()
+                    } else {
+                        "Tombol × sekarang langsung menutup WhatsLite sepenuhnya.".into()
+                    },
+                    false,
+                ));
+                self.invalidate();
+            }
+            SETTINGS_AUTOSTART => {
+                let next = !dialogs::is_autostart_enabled();
+                match dialogs::set_autostart_background(next) {
+                    Ok(()) => {
+                        self.notice = Some((
+                            if next {
+                                "WhatsLite akan otomatis berjalan di latar belakang (Tray) saat Windows menyala."
+                                    .into()
+                            } else {
+                                "Autostart saat Windows menyala dimatikan.".into()
+                            },
+                            false,
+                        ));
+                    }
+                    Err(err) => self.notice = Some((err, true)),
+                }
+                self.invalidate();
+            }
+            SETTINGS_REGISTER_PROTO => {
+                let next = !dialogs::is_whatsapp_protocol_registered();
+                match dialogs::set_whatsapp_protocol_registered(next) {
+                    Ok(()) => {
+                        self.notice = Some((
+                            if next {
+                                "Tautan whatsapp:// sekarang otomatis membuka WhatsLite.".into()
+                            } else {
+                                "Penangan tautan whatsapp:// dihapus dari Windows.".into()
+                            },
+                            false,
+                        ));
+                    }
+                    Err(err) => self.notice = Some((err, true)),
+                }
+                self.invalidate();
+            }
+            SETTINGS_STORAGE => self.open_storage_panel(),
+            SETTINGS_QUIT => {
+                self.force_quit = true;
+                unsafe { DestroyWindow(self.hwnd) };
+            }
             SETTINGS_LOGOUT => self.handle_action(UiAction::ClickLogout),
             SETTINGS_RELINK => self.handle_action(UiAction::ClickRelink),
             THEME_AUTO => {
@@ -2878,13 +3207,18 @@ impl AppState {
     }
 
     fn show_tray_menu(&mut self) {
+        let visible = unsafe { IsWindowVisible(self.hwnd) != 0 };
         let choice = unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
                 return;
             }
             append_menu_item(menu, TRAY_OPEN, "Buka WhatsLite");
-            append_menu_item(menu, TRAY_QUIT, "Keluar");
+            if visible {
+                append_menu_item(menu, TRAY_HIDE, "Sembunyikan ke Latar Belakang");
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            append_menu_item(menu, TRAY_QUIT, "Keluar Sepenuhnya");
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             SetForegroundWindow(self.hwnd);
@@ -2902,9 +3236,13 @@ impl AppState {
         };
         match choice {
             TRAY_OPEN => self.restore_from_tray(),
-            TRAY_QUIT => unsafe {
-                DestroyWindow(self.hwnd);
-            },
+            TRAY_HIDE => self.hide_to_tray(),
+            TRAY_QUIT => {
+                self.force_quit = true;
+                unsafe {
+                    DestroyWindow(self.hwnd);
+                }
+            }
             _ => {}
         }
     }
@@ -2936,10 +3274,16 @@ impl AppState {
 struct CreateParams {
     data_dir: PathBuf,
     demo: bool,
+    open_target: Option<String>,
 }
 
 /// Starts the native Win32 event loop and runs until the user exits.
-pub fn run(data_dir: PathBuf, demo: bool) -> anyhow::Result<()> {
+pub fn run(
+    data_dir: PathBuf,
+    demo: bool,
+    start_in_background: bool,
+    open_target: Option<String>,
+) -> anyhow::Result<()> {
     let _com_guard = wic::ComGuard::init_sta();
     // SAFETY: per-monitor DPI v2 ensures crisp rendering on 125%-200% displays.
     unsafe {
@@ -2973,7 +3317,11 @@ pub fn run(data_dir: PathBuf, demo: bool) -> anyhow::Result<()> {
     } else {
         "WhatsLite — WhatsApp Ringan"
     });
-    let mut params = CreateParams { data_dir, demo };
+    let mut params = CreateParams {
+        data_dir,
+        demo,
+        open_target,
+    };
 
     // WS_EX_APPWINDOW ensures WhatsLite and its 32x32 icon always appear on the Windows Taskbar.
     let hwnd = unsafe {
@@ -2998,8 +3346,15 @@ pub fn run(data_dir: PathBuf, demo: bool) -> anyhow::Result<()> {
 
     let palette = Palette::for_system();
     theme::apply_titlebar_theme(hwnd, &palette);
-    unsafe {
-        ShowWindow(hwnd, SW_SHOW);
+    if start_in_background {
+        // Stay hidden in System Tray on startup and trim memory once initial connect settles.
+        unsafe {
+            SetTimer(hwnd, ID_TIMER_TRIM, 4000, None);
+        }
+    } else {
+        unsafe {
+            ShowWindow(hwnd, SW_SHOW);
+        }
     }
 
     // Event-driven message pump: blocks in kernel at 0% idle CPU.
@@ -3219,6 +3574,14 @@ unsafe extern "system" fn wnd_proc(
             censor_rects: Vec::new(),
             censor_drag_start: None,
             censor_draft: None,
+            force_quit: false,
+            loading_older_from_phone: false,
+            pending_hd_mode: false,
+            pending_scroll_to_msg_id: None,
+            pending_open_target: params.open_target.clone(),
+            storage_open: false,
+            storage_stats: None,
+            storage_loading: false,
         });
         state.sync_child_controls();
         let ptr = Box::into_raw(state);
@@ -3324,6 +3687,8 @@ unsafe extern "system" fn wnd_proc(
                 state.invalidate();
             } else if state.inchat_search_open {
                 state.toggle_inchat_search();
+            } else if state.storage_open {
+                state.close_storage_panel();
             } else if state.info_open {
                 state.close_chat_info();
             } else if state.gallery_open {
@@ -3424,7 +3789,9 @@ unsafe extern "system" fn wnd_proc(
                 unsafe {
                     KillTimer(hwnd, ID_TIMER_TRIM);
                 }
-                state.trim_idle_memory(false);
+                let hidden_or_min =
+                    unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 };
+                state.trim_idle_memory(hidden_or_min);
             }
             0
         }
@@ -3641,6 +4008,15 @@ unsafe extern "system" fn wnd_proc(
                                 | UiAction::ClickCensorClear
                                 | UiAction::ClickCensorApply
                                 | UiAction::ClickCensorCancel
+                                | UiAction::RequestOlderFromPhone
+                                | UiAction::ClickCopyPairCode
+                                | UiAction::ClickBackToQr
+                                | UiAction::ClickTogglePendingHd
+                                | UiAction::ClickCloseStorage
+                                | UiAction::ClickClearCache(_)
+                                | UiAction::ClickRefreshStorage
+                                | UiAction::ClickOpenDataFolder
+                                | UiAction::ClickInfoMarkUnread
                         )
                 });
             let new_hover = if !state.show_pairing_screen()
@@ -3679,10 +4055,7 @@ unsafe extern "system" fn wnd_proc(
                 .find(|l| pt_in_rect(x, y, l.rect))
                 .cloned()
             {
-                if !dialogs::open_url_safely(hwnd, &link.url) {
-                    state.notice = Some(("Tautan tidak valid atau diblokir.".into(), true));
-                    state.invalidate();
-                }
+                state.handle_clicked_url(&link.url);
                 return 0;
             }
             if let Some(hit) = state
@@ -3942,13 +4315,62 @@ unsafe extern "system" fn wnd_proc(
                 censor_kind: state.censor_kind,
                 censor_rects: &state.censor_rects,
                 censor_draft: state.censor_draft,
+                loading_older_from_phone: state.loading_older_from_phone,
+                pending_hd_mode: state.pending_hd_mode,
+                storage_open: state.storage_open,
+                storage_stats: state.storage_stats.as_ref(),
+                storage_loading: state.storage_loading,
             };
             paint_window(hdc, &mut state.d2d, &paint_state, &mut state.layout);
             unsafe { EndPaint(hwnd, &ps) };
+            // If Jump-to-Quoted just loaded an older page, now that msg_scroll_targets are measured, snap straight to it!
+            if let Some(target_id) = state.pending_scroll_to_msg_id.take()
+                && let Some(pos) = state.messages.iter().position(|m| m.id == target_id)
+                && let Some(&target_scroll) = state.layout.msg_scroll_targets.get(pos)
+            {
+                state.msg_scroll = target_scroll.clamp(0, state.layout.max_msg_scroll);
+                if state.msg_scroll < 60 {
+                    state.unread_below = 0;
+                }
+                state.invalidate();
+            }
+            0
+        }
+        WM_COPYDATA => {
+            let cds = lparam as *const COPYDATASTRUCT;
+            if !cds.is_null() {
+                let cds_ref = unsafe { &*cds };
+                if cds_ref.dwData == COPYDATA_OPEN_TARGET {
+                    state.restore_from_tray();
+                    if cds_ref.cbData > 0 && !cds_ref.lpData.is_null() {
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                cds_ref.lpData.cast::<u8>(),
+                                (cds_ref.cbData as usize).min(4096),
+                            )
+                        };
+                        if let Ok(raw) = std::str::from_utf8(bytes)
+                            && !raw.trim().is_empty()
+                        {
+                            state.open_target_str(raw);
+                        }
+                    }
+                    return 1;
+                }
+            }
+            0
+        }
+        WM_APP_FORCE_QUIT => {
+            state.force_quit = true;
+            unsafe { DestroyWindow(hwnd) };
             0
         }
         WM_CLOSE => {
-            unsafe { DestroyWindow(hwnd) };
+            if state.appearance.close_to_tray && !state.force_quit {
+                state.hide_to_tray();
+            } else {
+                unsafe { DestroyWindow(hwnd) };
+            }
             0
         }
         WM_DESTROY => {

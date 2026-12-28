@@ -39,11 +39,11 @@ use whatsapp_rust::waproto::protobuf::Message as _;
 use whatsapp_rust::RevokeType;
 
 use crate::model::{
-    BackendCmd, ChatFilter, ChatInfoDetails, ChatMessage, ChatSummary, ContactCardData,
-    GroupMember, LinkState, LocationData, MAX_DOWNLOAD_BYTES, MediaMeta, MessageKind,
-    MessageStatus, PAGE_SIZE, Quote, TypingActivity, UiEvent, extract_vcard_phone,
-    format_ephemeral_duration, is_placeholder_phone_name, jid_user_tag, normalize_phone_to_jid,
-    now_unix, short_jid,
+    BackendCmd, CacheClearScope, ChatFilter, ChatInfoDetails, ChatMessage, ChatSummary,
+    ContactCardData, GroupMember, LinkState, LocationData, MAX_DOWNLOAD_BYTES, MediaMeta,
+    MessageKind, MessageStatus, PAGE_SIZE, Quote, StorageStats, TypingActivity, UiEvent,
+    extract_vcard_phone, format_bytes, format_ephemeral_duration, is_placeholder_phone_name,
+    jid_user_tag, normalize_phone_digits, normalize_phone_to_jid, now_unix, short_jid,
 };
 use crate::safety;
 use crate::storage::Archive;
@@ -155,6 +155,10 @@ struct Worker {
     contacts_syncing: bool,
     current_query: String,
     current_filter: ChatFilter,
+    pair_code_active: bool,
+    latest_qr_payload: Option<String>,
+    history_request_chat: Option<String>,
+    demo_older_batches: u32,
 }
 
 enum InternalMsg {
@@ -229,6 +233,16 @@ enum InternalMsg {
         result: Result<String, String>,
     },
     ContactsSynced(bool),
+    StorageInspected(StorageStats),
+    CacheCleared {
+        scope: CacheClearScope,
+        freed_bytes: u64,
+        stats: StorageStats,
+    },
+    OlderHistoryRequested {
+        chat_jid: String,
+        result: Result<(), String>,
+    },
     NeedRelink {
         gen_id: u64,
         reset_session: bool,
@@ -289,6 +303,10 @@ impl Worker {
             contacts_syncing: false,
             current_query: String::new(),
             current_filter: ChatFilter::All,
+            pair_code_active: false,
+            latest_qr_payload: None,
+            history_request_chat: None,
+            demo_older_batches: 0,
         }
     }
 
@@ -410,6 +428,8 @@ impl Worker {
         // Always shut down the previous BotHandle cleanly BEFORE touching session.db
         // so Windows releases SQLite file locks before any session reset.
         self.stop_whatsapp().await;
+        self.pair_code_active = false;
+        self.latest_qr_payload = None;
         self.bot_gen = self.bot_gen.wrapping_add(1);
         let gen_id = self.bot_gen;
         self.emit(UiEvent::LinkChanged(LinkState::Connecting));
@@ -508,6 +528,32 @@ impl Worker {
                     }
                 }
             }
+            BackendCmd::LoadMessagesAround {
+                chat_jid,
+                target_msg_id,
+            } => {
+                if let Some(db) = &self.archive {
+                    match db.load_messages_until_id(&chat_jid, &target_msg_id, 260) {
+                        Ok(Some((messages, has_more))) => {
+                            self.emit(UiEvent::MessagesLoaded {
+                                chat_jid,
+                                messages,
+                                prepend: false,
+                                has_more,
+                            });
+                        }
+                        Ok(None) => {
+                            self.emit(UiEvent::QuoteNotFoundInArchive { target_msg_id });
+                        }
+                        Err(err) => {
+                            self.emit(UiEvent::Error(format!("Gagal mencari pesan asli: {err}")));
+                        }
+                    }
+                }
+            }
+            BackendCmd::RequestOlderHistory { chat_jid } => {
+                self.request_older_history(chat_jid).await;
+            }
             BackendCmd::SearchMessages { query } => {
                 if let Some(db) = &self.archive {
                     match db.search_messages(&query, 50) {
@@ -534,8 +580,9 @@ impl Worker {
                 chat_jid,
                 path,
                 caption,
+                as_document,
             } => {
-                self.send_file(chat_jid, path, caption).await;
+                self.send_file(chat_jid, path, caption, as_document).await;
             }
             BackendCmd::SendReaction {
                 chat_jid,
@@ -866,6 +913,27 @@ impl Worker {
                 self.emit_chats_current();
                 self.emit(UiEvent::OpenChatRequested(jid));
             }
+            BackendCmd::OpenDeepLink {
+                phone,
+                prefill_text,
+            } => {
+                let Some(jid) = normalize_phone_to_jid(&phone) else {
+                    self.emit(UiEvent::Error(
+                        "Tautan WhatsApp tidak berisi nomor telepon yang valid.".into(),
+                    ));
+                    return;
+                };
+                if let Some(db) = &self.archive {
+                    let _ = db.ensure_chat_exists(&jid, "");
+                }
+                self.current_filter = ChatFilter::All;
+                self.current_query.clear();
+                self.emit_chats_current();
+                self.emit(UiEvent::OpenChatWithDraft {
+                    chat_jid: jid,
+                    prefill_text,
+                });
+            }
             BackendCmd::OpenSelfChat => {
                 let self_jid = if self.demo {
                     "62811100003@s.whatsapp.net".to_owned()
@@ -896,6 +964,27 @@ impl Worker {
                     let _ = db.save_appearance(&cfg);
                 }
             }
+            BackendCmd::InspectStorage => {
+                let dir = self.data_dir.clone();
+                let tx = self.internal_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let stats = scan_storage_stats(&dir);
+                    let _ = tx.send(InternalMsg::StorageInspected(stats));
+                });
+            }
+            BackendCmd::ClearCache(scope) => {
+                let dir = self.data_dir.clone();
+                let tx = self.internal_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let freed_bytes = clear_cache_dirs(&dir, scope);
+                    let stats = scan_storage_stats(&dir);
+                    let _ = tx.send(InternalMsg::CacheCleared {
+                        scope,
+                        freed_bytes,
+                        stats,
+                    });
+                });
+            }
             BackendCmd::TrimMemory => {
                 if let Some(db) = &self.archive {
                     db.shrink_memory();
@@ -912,33 +1001,59 @@ impl Worker {
             BackendCmd::PairWithPhone { phone } => {
                 if self.demo {
                     self.emit(UiEvent::StatusNotice(
-                        "Tautan nomor tidak aktif di mode demo.".into(),
+                        "Tautan kode 8 digit tidak aktif di mode demo.".into(),
                     ));
                     return;
                 }
-                let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
-                if digits.len() < 8 {
+                let Some(digits) = normalize_phone_digits(&phone) else {
                     self.emit(UiEvent::Error(
-                        "Masukkan nomor telepon internasional tanpa + (contoh: 6281234567890)."
+                        "Masukkan nomor HP yang valid (contoh: 081234567890 atau 6281234567890)."
                             .into(),
                     ));
                     return;
-                }
+                };
                 let Some(client) = self.client.clone() else {
-                    self.emit(UiEvent::Error("Belum terhubung ke server WhatsApp.".into()));
+                    self.emit(UiEvent::Error(
+                        "Belum terhubung ke server WhatsApp. Klik 'Muat Ulang QR' dulu.".into(),
+                    ));
                     return;
                 };
+                self.emit(UiEvent::StatusNotice(
+                    "Meminta kode tautan 8 digit dari WhatsApp...".into(),
+                ));
                 let tx = self.internal_tx.clone();
                 tokio::spawn(async move {
+                    // Cancel any previously active pair code so re-requesting with a new number succeeds.
+                    let _ = client.cancel_pair_code().await;
                     let res = client
                         .pair_with_code(PairCodeOptions {
                             phone_number: digits,
                             ..Default::default()
                         })
                         .await
-                        .map_err(|e| e.to_string());
+                        .map_err(|e| {
+                            let s = e.to_string();
+                            if s.contains("400") || s.to_ascii_lowercase().contains("throttl") {
+                                "WhatsApp membatasi sementara permintaan kode untuk nomor ini (rate-limit). Tunggu sebentar atau pakai QR.".to_owned()
+                            } else {
+                                s
+                            }
+                        });
                     let _ = tx.send(InternalMsg::PairCode(res));
                 });
+            }
+            BackendCmd::CancelPairCode => {
+                self.pair_code_active = false;
+                if let Some(client) = self.client.clone() {
+                    tokio::spawn(async move {
+                        let _ = client.cancel_pair_code().await;
+                    });
+                }
+                if let Some(qr) = self.latest_qr_payload.clone() {
+                    self.emit(UiEvent::LinkChanged(LinkState::QrCode(qr)));
+                } else if !self.demo && !self.connected {
+                    self.start_whatsapp(false).await;
+                }
             }
             BackendCmd::Relink { reset_session } => {
                 if !self.demo {
@@ -969,21 +1084,27 @@ impl Worker {
         match event {
             E::PairingQrCode(qr) => {
                 let payload = format!("{NATIVE_CAMERA_DEEP_LINK_PREFIX}{}", qr.code);
-                self.emit(UiEvent::LinkChanged(LinkState::QrCode(payload)));
+                self.latest_qr_payload = Some(payload.clone());
+                // Never let background 20s QR rotations wipe out an active 8-digit pairing code!
+                if !self.pair_code_active {
+                    self.emit(UiEvent::LinkChanged(LinkState::QrCode(payload)));
+                }
             }
             E::PairingCode(code) => {
+                self.pair_code_active = true;
                 self.emit(UiEvent::LinkChanged(LinkState::PairingCode(
                     code.code.clone(),
                 )));
             }
             E::PairingCodeError(err) => {
+                self.pair_code_active = false;
                 self.emit(UiEvent::Error(format!(
                     "Gagal menautkan nomor telepon: {}",
                     err.error
                 )));
             }
             E::PairingQrCodesExhausted(ex) => {
-                if ex.disconnected {
+                if ex.disconnected && !self.pair_code_active {
                     let _ = self.internal_tx.send(InternalMsg::NeedRelink {
                         gen_id: self.bot_gen,
                         reset_session: false,
@@ -991,6 +1112,8 @@ impl Worker {
                 }
             }
             E::PairSuccess(pair) => {
+                self.pair_code_active = false;
+                self.latest_qr_payload = None;
                 self.me_jid = pair.id.to_non_ad_string();
                 if let Some(db) = &self.archive {
                     let _ = db.set_meta("me_jid", &self.me_jid);
@@ -1000,6 +1123,8 @@ impl Worker {
             E::Connected(_) => {
                 self.connected = true;
                 self.logged_out = false;
+                self.pair_code_active = false;
+                self.latest_qr_payload = None;
                 if let Some(client) = &self.client {
                     if let Some(pn) = client.pn() {
                         self.me_jid = pn.to_non_ad_string();
@@ -1441,14 +1566,24 @@ impl Worker {
                 Err(err) => self.emit(UiEvent::Error(format!("Gagal mengirim file: {err}"))),
             },
             InternalMsg::PairCode(res) => match res {
-                Ok(code) => self.emit(UiEvent::LinkChanged(LinkState::PairingCode(code))),
-                Err(err) => self.emit(UiEvent::Error(format!(
-                    "Gagal meminta kode tautan: {err}"
-                ))),
+                Ok(code) => {
+                    self.pair_code_active = true;
+                    self.emit(UiEvent::LinkChanged(LinkState::PairingCode(code)));
+                    self.emit(UiEvent::StatusNotice(
+                        "Kode 8 digit siap! Buka WhatsApp HP → Perangkat Tertaut → Tautkan dengan nomor telepon.".into(),
+                    ));
+                }
+                Err(err) => {
+                    self.pair_code_active = false;
+                    self.emit(UiEvent::Error(format!("Gagal meminta kode 8 digit: {err}")));
+                }
             },
             InternalMsg::HistoryParsed(Ok(parsed)) => {
                 let me_jid = self.me_jid.clone();
                 let me_lid = self.me_lid.clone();
+                let mut total_msgs: usize = 0;
+                let mut matched_requested_chat: Option<String> = None;
+                let requested = self.history_request_chat.clone();
                 if let Some(db) = &mut self.archive {
                     let _ = db.in_transaction(|tx| {
                         for (lid, pn) in &parsed.lids {
@@ -1479,6 +1614,9 @@ impl Worker {
                             let chat_jid = tx
                                 .resolve_lid(&chat.jid)
                                 .unwrap_or_else(|| chat.jid.clone());
+                            if requested.as_deref() == Some(chat_jid.as_str()) {
+                                matched_requested_chat = Some(chat_jid.clone());
+                            }
                             let is_group = chat_jid.ends_with("@g.us");
                             if let Some(name) = &chat.name {
                                 // HistorySync Conversation.name is only a fallback label (and may be a masked
@@ -1503,6 +1641,7 @@ impl Worker {
                             } else if chat.ephemeral_secs > 0 {
                                 let _ = tx.set_chat_ephemeral(&chat_jid, chat.ephemeral_secs);
                             }
+                            total_msgs = total_msgs.saturating_add(chat.messages.len());
                             for (msg, raw, mentioned_jids, mention_all, poll_opt) in &chat.messages {
                                 let mut m = msg.clone();
                                 m.chat_jid = chat_jid.clone();
@@ -1548,8 +1687,15 @@ impl Worker {
                     });
                     db.shrink_memory();
                 }
-                self.emit_chats("");
+                if matched_requested_chat.is_some() {
+                    self.history_request_chat = None;
+                }
+                self.emit_chats_current();
                 self.emit(UiEvent::ContactsUpdated);
+                self.emit(UiEvent::HistorySynced {
+                    chat_jid: matched_requested_chat,
+                    added_messages: total_msgs,
+                });
                 self.resolve_unnamed_groups();
                 self.emit(UiEvent::TrimMemoryHint);
             }
@@ -1702,6 +1848,65 @@ impl Worker {
                 self.emit(UiEvent::ContactsUpdated);
                 self.emit(UiEvent::TrimMemoryHint);
             }
+            InternalMsg::StorageInspected(stats) => {
+                self.emit(UiEvent::StorageStatsLoaded(stats));
+            }
+            InternalMsg::CacheCleared {
+                scope,
+                freed_bytes,
+                stats,
+            } => {
+                if let Some(db) = &self.archive {
+                    match scope {
+                        CacheClearScope::Media => {
+                            let _ = db.clear_cached_media_paths();
+                        }
+                        CacheClearScope::Avatars => {
+                            let _ = db.clear_cached_avatar_paths();
+                            self.fetched_avatars.clear();
+                            self.avatar_queue.clear();
+                        }
+                        CacheClearScope::AllCache => {
+                            let _ = db.clear_cached_media_paths();
+                            let _ = db.clear_cached_avatar_paths();
+                            self.fetched_avatars.clear();
+                            self.avatar_queue.clear();
+                        }
+                    }
+                    db.checkpoint_and_shrink();
+                }
+                self.emit(UiEvent::StorageStatsLoaded(stats));
+                self.emit_chats_current();
+                self.emit(UiEvent::TrimMemoryHint);
+                let label = match scope {
+                    CacheClearScope::Media => "cache media & foto",
+                    CacheClearScope::Avatars => "cache avatar",
+                    CacheClearScope::AllCache => "seluruh cache",
+                };
+                self.emit(UiEvent::StatusNotice(format!(
+                    "Berhasil membersihkan {label} ({} dibebaskan).",
+                    format_bytes(freed_bytes)
+                )));
+            }
+            InternalMsg::OlderHistoryRequested { chat_jid, result } => match result {
+                Ok(()) => {
+                    self.emit(UiEvent::StatusNotice(
+                        "Permintaan riwayat lama dikirim ke HP — menunggu balasan...".into(),
+                    ));
+                }
+                Err(err) => {
+                    if self.history_request_chat.as_deref() == Some(chat_jid.as_str()) {
+                        self.history_request_chat = None;
+                    }
+                    self.emit(UiEvent::HistorySynced {
+                        chat_jid: Some(chat_jid),
+                        added_messages: 0,
+                    });
+                    self.emit(UiEvent::Error(format!(
+                        "Gagal meminta riwayat lama dari HP: {err}"
+                    )));
+                }
+            },
             InternalMsg::NeedRelink {
                 gen_id,
                 reset_session,
@@ -2120,7 +2325,8 @@ impl Worker {
                 .and_then(|m| m.local_path.clone())
                 .filter(|p| p.is_file())
             {
-                self.send_file(to_chat_jid, p, src.body).await;
+                self.send_file(to_chat_jid, p, src.body, src.kind == MessageKind::Document)
+                    .await;
                 self.emit(UiEvent::StatusNotice("Lampiran sedang diteruskan...".into()));
                 return;
             }
@@ -2857,13 +3063,128 @@ impl Worker {
         });
     }
 
-    async fn send_file(&mut self, chat_jid: String, path: PathBuf, caption: String) {
+    async fn request_older_history(&mut self, chat_jid: String) {
+        if self.demo {
+            if self.demo_older_batches >= 3 {
+                self.emit(UiEvent::HistorySynced {
+                    chat_jid: Some(chat_jid),
+                    added_messages: 0,
+                });
+                self.emit(UiEvent::StatusNotice(
+                    "Seluruh riwayat demo untuk chat ini sudah dimuat.".into(),
+                ));
+                return;
+            }
+            self.demo_older_batches += 1;
+            let batch = self.demo_older_batches;
+            if let Some(db) = &self.archive {
+                let oldest_ts = db
+                    .oldest_message_anchor(&chat_jid)
+                    .ok()
+                    .flatten()
+                    .map(|(_, _, ts)| ts)
+                    .unwrap_or_else(now_unix);
+                let peer_name = db.chat_name(&chat_jid);
+                for i in 1..=6i64 {
+                    let ts = oldest_ts - i * 3600;
+                    let from_me = i % 2 == 0;
+                    let msg = ChatMessage {
+                        id: format!("demo-hist-{batch}-{i}"),
+                        chat_jid: chat_jid.clone(),
+                        sender_jid: if from_me {
+                            self.me_jid.clone()
+                        } else {
+                            chat_jid.clone()
+                        },
+                        sender_name: if from_me {
+                            "Saya".into()
+                        } else {
+                            peer_name.clone()
+                        },
+                        from_me,
+                        ts,
+                        kind: MessageKind::Text,
+                        body: format!("Arsip pesan lebih lama #{i} (batch riwayat {batch})"),
+                        quote: None,
+                        reactions: String::new(),
+                        media: None,
+                        status: MessageStatus::Read,
+                        edited: false,
+                        deleted: false,
+                        view_once: false,
+                        mentions_me: false,
+                        starred: false,
+                        forwarded: false,
+                        poll: None,
+                        location: None,
+                        contact: None,
+                    };
+                    let _ = db.upsert_message(&msg, None, false);
+                }
+            }
+            self.emit(UiEvent::HistorySynced {
+                chat_jid: Some(chat_jid),
+                added_messages: 6,
+            });
+            self.emit(UiEvent::StatusNotice(
+                "Berhasil menarik 6 pesan riwayat lebih lama (mode demo).".into(),
+            ));
+            return;
+        }
+
+        let (Some(client), Ok(jid)) = (self.client.clone(), chat_jid.parse::<Jid>()) else {
+            self.emit(UiEvent::HistorySynced {
+                chat_jid: Some(chat_jid),
+                added_messages: 0,
+            });
+            self.emit(UiEvent::Error(
+                "Tidak dapat menarik riwayat: belum terhubung ke WhatsApp.".into(),
+            ));
+            return;
+        };
+        let anchor = self
+            .archive
+            .as_ref()
+            .and_then(|db| db.oldest_message_anchor(&chat_jid).ok().flatten());
+        let Some((oldest_id, oldest_from_me, oldest_ts)) = anchor else {
+            self.emit(UiEvent::HistorySynced {
+                chat_jid: Some(chat_jid),
+                added_messages: 0,
+            });
+            self.emit(UiEvent::StatusNotice(
+                "Belum ada pesan jangkar untuk meminta riwayat lama.".into(),
+            ));
+            return;
+        };
+        self.history_request_chat = Some(chat_jid.clone());
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let res = client
+                .fetch_message_history(&jid, &oldest_id, oldest_from_me, oldest_ts * 1000, 50)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(InternalMsg::OlderHistoryRequested {
+                chat_jid,
+                result: res,
+            });
+        });
+    }
+
+    async fn send_file(
+        &mut self,
+        chat_jid: String,
+        path: PathBuf,
+        caption: String,
+        as_document: bool,
+    ) {
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("file")
             .to_owned();
-        let (mime, is_image) = safety::classify_upload_file(&path);
+        let (mime, detected_image) = safety::classify_upload_file(&path);
+        let is_image = detected_image && !as_document;
         let bytes = match tokio::fs::read(&path).await {
             Ok(b) => b,
             Err(err) => {
@@ -4264,6 +4585,115 @@ fn ensure_demo_avatar(
     Some(path)
 }
 
+/// Scans WhatsLite's local data directory for disk footprint breakdown without holding file handles.
+pub fn scan_storage_stats(data_dir: &Path) -> StorageStats {
+    let mut stats = StorageStats::default();
+    for sub in ["downloads", "thumbs", "pasted"] {
+        let (b, c) = dir_size_and_count(&data_dir.join(sub));
+        stats.media_bytes = stats.media_bytes.saturating_add(b);
+        stats.media_files = stats.media_files.saturating_add(c);
+    }
+    let (ab, ac) = dir_size_and_count(&data_dir.join("avatars"));
+    stats.avatar_bytes = ab;
+    stats.avatar_files = ac;
+
+    let (sb, sc) = dir_size_and_count(&data_dir.join("stickers"));
+    stats.sticker_cache_bytes = sb;
+    stats.sticker_cache_files = sc;
+
+    let (fb, fc) = dir_size_and_count(&data_dir.join("fav_stickers"));
+    stats.fav_sticker_bytes = fb;
+    stats.fav_sticker_files = fc;
+
+    for db_name in [
+        "archive.db",
+        "archive.db-wal",
+        "archive.db-shm",
+        "demo_archive.db",
+        "demo_archive.db-wal",
+        "demo_archive.db-shm",
+        "session.db",
+        "session.db-wal",
+        "session.db-shm",
+    ] {
+        if let Ok(meta) = std::fs::metadata(data_dir.join(db_name)) {
+            stats.db_bytes = stats.db_bytes.saturating_add(meta.len());
+        }
+    }
+    stats.total_bytes = stats
+        .media_bytes
+        .saturating_add(stats.avatar_bytes)
+        .saturating_add(stats.sticker_cache_bytes)
+        .saturating_add(stats.fav_sticker_bytes)
+        .saturating_add(stats.db_bytes);
+    stats
+}
+
+fn dir_size_and_count(dir: &Path) -> (u64, u32) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut bytes = 0u64;
+    let mut count = 0u32;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                bytes = bytes.saturating_add(meta.len());
+                count = count.saturating_add(1);
+            } else if meta.is_dir() {
+                let (sb, sc) = dir_size_and_count(&p);
+                bytes = bytes.saturating_add(sb);
+                count = count.saturating_add(sc);
+            }
+        }
+    }
+    (bytes, count)
+}
+
+fn clear_dir_files(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut freed = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                let len = meta.len();
+                if std::fs::remove_file(&p).is_ok() {
+                    freed = freed.saturating_add(len);
+                }
+            } else if meta.is_dir() {
+                freed = freed.saturating_add(clear_dir_files(&p));
+                let _ = std::fs::remove_dir(&p);
+            }
+        }
+    }
+    freed
+}
+
+/// Safely removes cached files for `scope` while strictly preserving SQLite databases and `fav_stickers/`.
+pub fn clear_cache_dirs(data_dir: &Path, scope: CacheClearScope) -> u64 {
+    let mut freed = 0u64;
+    match scope {
+        CacheClearScope::Media => {
+            for sub in ["downloads", "thumbs", "pasted"] {
+                freed = freed.saturating_add(clear_dir_files(&data_dir.join(sub)));
+            }
+        }
+        CacheClearScope::Avatars => {
+            freed = freed.saturating_add(clear_dir_files(&data_dir.join("avatars")));
+        }
+        CacheClearScope::AllCache => {
+            for sub in ["downloads", "thumbs", "pasted", "avatars", "stickers"] {
+                freed = freed.saturating_add(clear_dir_files(&data_dir.join(sub)));
+            }
+        }
+    }
+    freed
+}
+
 /// Resolves the per-user data directory (`%LOCALAPPDATA%\WhatsLite` on Windows).
 /// Automatically migrates an existing `ZapLite` data folder so previously linked sessions & chats stay intact.
 pub fn default_data_dir() -> PathBuf {
@@ -4337,6 +4767,48 @@ mod tests {
         assert!(v06.iter().any(|e| matches!(e, UiEvent::FavStickersLoaded(v) if !v.is_empty())));
         assert!(v06.iter().any(|e| matches!(e, UiEvent::ChatInfoLoaded(i) if i.chat_jid == "120363000099@g.us" && !i.members.is_empty())));
         assert!(v06.iter().any(|e| matches!(e, UiEvent::PollUpdated { msg_id, .. } if msg_id == "demo-poll")));
+
+        // Verify v1.0.0 backend commands: storage inspect/clear, deep-link open, older history, HD document send.
+        handle.send(BackendCmd::InspectStorage);
+        handle.send(BackendCmd::OpenDeepLink {
+            phone: "0812-3456-7890".into(),
+            prefill_text: Some("Halo dari link".into()),
+        });
+        handle.send(BackendCmd::RequestOlderHistory {
+            chat_jid: "62811100001@s.whatsapp.net".into(),
+        });
+        let sample_png = dir.path().join("hd-photo.png");
+        std::fs::write(&sample_png, b"\x89PNG\r\n\x1a\n1234").unwrap();
+        handle.send(BackendCmd::SendFile {
+            chat_jid: "62811100001@s.whatsapp.net".into(),
+            path: sample_png,
+            caption: "Foto asli HD".into(),
+            as_document: true,
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        let v10 = handle.drain_events();
+        assert!(v10.iter().any(|e| matches!(e, UiEvent::StorageStatsLoaded(s) if s.total_bytes > 0)));
+        assert!(v10.iter().any(|e| matches!(
+            e,
+            UiEvent::OpenChatWithDraft { chat_jid, prefill_text }
+                if chat_jid == "6281234567890@s.whatsapp.net"
+                && prefill_text.as_deref() == Some("Halo dari link")
+        )));
+        assert!(v10.iter().any(|e| matches!(
+            e,
+            UiEvent::HistorySynced { chat_jid: Some(c), added_messages }
+                if c == "62811100001@s.whatsapp.net" && *added_messages == 6
+        )));
+        assert!(v10.iter().any(|e| matches!(
+            e,
+            UiEvent::MessageIncoming { message, .. }
+                if message.kind == MessageKind::Document && message.body == "Foto asli HD"
+        )));
+
+        handle.send(BackendCmd::ClearCache(CacheClearScope::AllCache));
+        std::thread::sleep(Duration::from_millis(200));
+        let cleared = handle.drain_events();
+        assert!(cleared.iter().any(|e| matches!(e, UiEvent::StorageStatsLoaded(_))));
 
         handle.send(BackendCmd::SendText {
             chat_jid: "62811100001@s.whatsapp.net".into(),

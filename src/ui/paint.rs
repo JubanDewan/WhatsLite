@@ -11,11 +11,11 @@ use windows_sys::Win32::Foundation::{COLORREF, RECT};
 use windows_sys::Win32::Graphics::Gdi::HDC;
 
 use crate::model::{
-    AppearanceConfig, CensorKind, CensorRect, ChatFilter, ChatInfoDetails, ChatMessage,
-    ChatSummary, EditTarget, FavSticker, GalleryItem, GalleryTab, GroupMember, LinkState,
-    MessageKind, MessageStatus, PendingFile, PickerTab, Quote, VoicePlaybackState, format_bytes,
-    format_date_divider, format_duration_ms, format_ephemeral_duration, format_short_time,
-    local_day_key, name_initials, short_jid,
+    AppearanceConfig, CacheClearScope, CensorKind, CensorRect, ChatFilter, ChatInfoDetails,
+    ChatMessage, ChatSummary, EditTarget, FavSticker, GalleryItem, GalleryTab, GroupMember,
+    LinkState, MessageKind, MessageStatus, PendingFile, PickerTab, Quote, StorageStats,
+    VoicePlaybackState, format_bytes, format_date_divider, format_duration_ms,
+    format_ephemeral_duration, format_short_time, local_day_key, name_initials, short_jid,
 };
 use crate::richtext::{RichText, parse_whatsapp_text};
 use crate::ui::d2d::{D2dRenderer, FrameCanvas, HAlign, TextStyle, VAlign};
@@ -106,6 +106,16 @@ pub enum UiAction {
     ClickCensorClear,
     ClickCensorApply,
     ClickCensorCancel,
+    // v1.0.0 actions
+    RequestOlderFromPhone,
+    ClickCopyPairCode,
+    ClickBackToQr,
+    ClickTogglePendingHd,
+    ClickCloseStorage,
+    ClickClearCache(CacheClearScope),
+    ClickRefreshStorage,
+    ClickOpenDataFolder,
+    ClickInfoMarkUnread,
 }
 
 #[derive(Clone, Copy)]
@@ -221,6 +231,12 @@ pub struct PaintState<'a> {
     pub censor_kind: CensorKind,
     pub censor_rects: &'a [CensorRect],
     pub censor_draft: Option<CensorRect>,
+    // v1.0.0 state
+    pub loading_older_from_phone: bool,
+    pub pending_hd_mode: bool,
+    pub storage_open: bool,
+    pub storage_stats: Option<&'a StorageStats>,
+    pub storage_loading: bool,
 }
 
 #[inline]
@@ -477,35 +493,37 @@ fn paint_pairing(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut Fra
             draw_qr(cv, payload, qr_area, max_dim);
         }
         LinkState::PairingCode(code) => {
-            cv.rounded_card(qr_area, p.bg, p.border, s(8) as f32);
+            cv.rounded_card(qr_area, p.bg, p.accent, s(8) as f32);
             cv.draw_text(
-                "Masukkan kode ini di WhatsApp HP Anda\n(Perangkat Tertaut → Tautkan dengan nomor telepon):",
+                "Buka WhatsApp di HP → Perangkat Tertaut → Tautkan dengan nomor telepon, lalu masukkan kode 8 digit ini:",
                 RECT {
                     left: qr_area.left + s(16),
-                    top: qr_area.top + s(20),
+                    top: qr_area.top + s(14),
                     right: qr_area.right - s(16),
-                    bottom: qr_area.top + s(74),
+                    bottom: qr_area.top + s(62),
                 },
-                TextStyle::Regular,
+                TextStyle::Small,
                 p.text_muted,
-                HAlign::Left,
+                HAlign::Center,
                 VAlign::Top,
                 true,
                 false,
             );
             let formatted = if code.len() == 8 {
-                format!("{}-{}", &code[..4], &code[4..])
+                format!("{} - {}", &code[..4], &code[4..])
             } else {
                 code.clone()
             };
+            let code_box = RECT {
+                left: qr_area.left + s(24),
+                top: qr_area.top + s(70),
+                right: qr_area.right - s(24),
+                bottom: qr_area.top + s(126),
+            };
+            cv.rounded_card(code_box, p.input_bg, p.border, s(8) as f32);
             cv.draw_text(
                 &formatted,
-                RECT {
-                    left: qr_area.left + s(16),
-                    top: qr_area.top + s(92),
-                    right: qr_area.right - s(16),
-                    bottom: qr_area.top + s(156),
-                },
+                code_box,
                 TextStyle::Code,
                 p.accent,
                 HAlign::Center,
@@ -513,6 +531,49 @@ fn paint_pairing(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut Fra
                 false,
                 false,
             );
+            let btn_y = (code_box.bottom + s(12)).min(qr_area.bottom - s(36));
+            let copy_w = s(126);
+            let back_w = s(126);
+            let total_w = copy_w + s(10) + back_w;
+            let start_x = qr_area.left + ((qr_area.right - qr_area.left - total_w) / 2).max(s(8));
+            let copy_r = RECT {
+                left: start_x,
+                top: btn_y,
+                right: start_x + copy_w,
+                bottom: btn_y + s(28),
+            };
+            let back_r = RECT {
+                left: copy_r.right + s(10),
+                top: btn_y,
+                right: copy_r.right + s(10) + back_w,
+                bottom: btn_y + s(28),
+            };
+            draw_button(
+                cv,
+                copy_r,
+                "Salin Kode",
+                p.accent,
+                p.accent_text,
+                TextStyle::Semibold,
+                s(6) as f32,
+            );
+            draw_button(
+                cv,
+                back_r,
+                "Kembali ke QR",
+                p.input_bg,
+                p.text,
+                TextStyle::Small,
+                s(6) as f32,
+            );
+            layout.hits.push(HitRegion {
+                rect: copy_r,
+                action: UiAction::ClickCopyPairCode,
+            });
+            layout.hits.push(HitRegion {
+                rect: back_r,
+                action: UiAction::ClickBackToQr,
+            });
         }
         LinkState::Connecting => {
             cv.rounded_card(qr_area, p.bg, p.border, s(8) as f32);
@@ -573,7 +634,7 @@ fn paint_pairing(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut Fra
     }
 
     cv.draw_text(
-        "Atau tautkan dengan nomor HP (mis. 6281234567890):",
+        "Atau tautkan dengan Kode 8 Digit (contoh: 0812... atau 62812...):",
         RECT {
             left: card.left + s(24),
             top: phone_y - s(22),
@@ -607,7 +668,7 @@ fn paint_pairing(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut Fra
     draw_button(
         cv,
         pair_btn,
-        "Minta Kode HP",
+        "Kode 8 Digit",
         p.accent,
         p.accent_text,
         TextStyle::Semibold,
@@ -1193,9 +1254,9 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
         );
     }
 
-    // Split conversation pane when Gallery OR Info Chat/Grup side panel is open (mutually exclusive)
-    let right_drawer_open = st.gallery_open || st.info_open;
-    let gallery_w = if st.active_chat.is_some() {
+    // Split conversation pane when Gallery, Info Chat/Grup, or Storage & Cache drawer is open
+    let right_drawer_open = st.gallery_open || st.info_open || st.storage_open;
+    let gallery_w = if st.storage_open || st.active_chat.is_some() {
         gallery_panel_width(pane_w, st.dpi, right_drawer_open)
     } else {
         0
@@ -1560,13 +1621,55 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
                         rect: censor_r,
                         action: UiAction::ClickCensorPending(img_idx),
                     });
-                    header_right = censor_r.left - s(8);
+                    header_right = censor_r.left - s(6);
+                }
+
+                // HD / Original Quality (lossless Document) toggle pill beside Sensor Foto
+                let hd_w = s(92);
+                let hd_r = RECT {
+                    left: header_right - hd_w,
+                    top: stage_rect.top + s(4),
+                    right: header_right,
+                    bottom: stage_rect.top + s(24),
+                };
+                if hd_r.left > left_x + s(80) {
+                    let (hd_bg, hd_fg, hd_lbl) = if st.pending_hd_mode {
+                        (p.accent, p.accent_text, "📄 HD (Asli)")
+                    } else {
+                        (p.input_bg, p.text_muted, "🖼 Standar")
+                    };
+                    cv.rounded_card(
+                        hd_r,
+                        hd_bg,
+                        if st.pending_hd_mode { p.accent } else { p.border },
+                        s(5) as f32,
+                    );
+                    cv.draw_text(
+                        hd_lbl,
+                        hd_r,
+                        TextStyle::Small,
+                        hd_fg,
+                        HAlign::Center,
+                        VAlign::Center,
+                        false,
+                        false,
+                    );
+                    layout.hits.push(HitRegion {
+                        rect: hd_r,
+                        action: UiAction::ClickTogglePendingHd,
+                    });
+                    header_right = hd_r.left - s(8);
                 }
             }
 
             let total_size: u64 = st.pending_files.iter().map(|f| f.size).sum();
+            let hd_tag = if first_img_idx.is_some() && st.pending_hd_mode {
+                " · HD Tanpa Kompresi (Dokumen)"
+            } else {
+                ""
+            };
             let header_txt = format!(
-                "{} file siap dikirim ({}) — ketik caption lalu tekan Enter / Kirim",
+                "{} file siap dikirim ({}){hd_tag} — ketik caption lalu Enter",
                 st.pending_files.len(),
                 format_bytes(total_size)
             );
@@ -1711,38 +1814,13 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             rect: send_rect,
             action: UiAction::ClickSend,
         });
-
-        // Right side drawer: Per-chat Gallery OR Info Chat / Grup
-        if gallery_w > 0 {
-            cv.vline(chat_right, header_h + 1, st.height, p.border);
-            let drawer_rect = RECT {
-                left: chat_right + 1,
-                top: header_h + 1,
-                right: st.width,
-                bottom: st.height,
-            };
-            if st.info_open {
-                layout.gallery_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                layout.max_gallery_scroll = 0;
-                layout.info_rect = drawer_rect;
-                paint_info_panel(cv, st, layout, drawer_rect);
-            } else {
-                layout.gallery_rect = drawer_rect;
-                paint_gallery_panel(cv, st, layout, drawer_rect);
-            }
-        } else {
-            layout.gallery_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            layout.max_gallery_scroll = 0;
-        }
     } else {
-        layout.gallery_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        layout.max_gallery_scroll = 0;
         cv.draw_text(
-            "WhatsLite siap digunakan.\n\n• Setting (pojok kanan atas) — Tema, Warna, Wallpaper, Always-on-Top, Tray, & Tautan\n• Ctrl+V — Paste screenshot atau file dari Explorer (dengan caption)\n• Drag & drop — Seret satu/banyak foto & dokumen ke bar pratinjau\n• Ctrl+K / Ctrl+F — Cari chat global atau cari teks di dalam percakapan\n• Galeri — Lihat semua Media, Dokumen, dan Tautan per chat langsung dari SQLite lokal\n• @ di grup — Tag anggota grup & lihat badge @ saat Anda disebut",
+            "WhatsLite v1.0.0 siap digunakan.\n\n• Setting (pojok kanan atas) — Latar Belakang (Tray), Autostart, Penyimpanan & Cache, Tema, Wallpaper, & Suara Notifikasi\n• Ctrl+V / Drag & Drop — Paste screenshot atau seret foto/dokumen (bisa Sensor Foto & kirim HD Kualitas Asli)\n• Klik kutipan balasan — Lompat langsung ke pesan asli bahkan lintas halaman arsip\n• Klik kanan chat — Pin, Bisukan, Arsipkan, atau Tandai Belum Dibaca\n• Tautan wa.me / whatsapp:// — Langsung membuka percakapan di WhatsLite",
             RECT {
                 left: pane_x + s(32),
                 top: msg_top + s(48),
-                right: st.width - s(32),
+                right: chat_right - s(32),
                 bottom: msg_bottom - s(24),
             },
             TextStyle::Regular,
@@ -1752,6 +1830,38 @@ fn paint_main_view(cv: &mut FrameCanvas<'_>, st: &PaintState<'_>, layout: &mut F
             true,
             false,
         );
+    }
+
+    // Right side drawer: Storage & Cache Manager, Info Chat/Grup, or Per-chat Gallery
+    if gallery_w > 0 {
+        cv.vline(chat_right, header_h + 1, st.height, p.border);
+        let drawer_rect = RECT {
+            left: chat_right + 1,
+            top: header_h + 1,
+            right: st.width,
+            bottom: st.height,
+        };
+        if st.storage_open {
+            layout.gallery_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            layout.max_gallery_scroll = 0;
+            layout.info_rect = drawer_rect;
+            layout.max_info_scroll = 0;
+            paint_storage_panel(cv, st, layout, drawer_rect);
+        } else if st.info_open && st.active_chat.is_some() {
+            layout.gallery_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            layout.max_gallery_scroll = 0;
+            layout.info_rect = drawer_rect;
+            paint_info_panel(cv, st, layout, drawer_rect);
+        } else if st.active_chat.is_some() {
+            layout.gallery_rect = drawer_rect;
+            paint_gallery_panel(cv, st, layout, drawer_rect);
+        } else {
+            layout.gallery_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            layout.max_gallery_scroll = 0;
+        }
+    } else {
+        layout.gallery_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        layout.max_gallery_scroll = 0;
     }
 }
 
@@ -2268,7 +2378,13 @@ fn paint_messages(
     let max_bubble_w = ((pane_w - pad_x * 2) * 72 / 100).clamp(s(160), s(560));
     let inner_pad = s(10);
     let gap = s(6);
-    let older_btn_h = if st.has_more_messages { s(36) } else { 0 };
+    let can_request_phone_history =
+        !st.has_more_messages && !st.messages.is_empty() && matches!(st.link, LinkState::Connected { .. });
+    let older_btn_h = if st.has_more_messages || can_request_phone_history {
+        s(36)
+    } else {
+        0
+    };
     let is_group = st.active_chat.is_some_and(|j| j.ends_with("@g.us"));
 
     let date_div_h = s(30);
@@ -2318,8 +2434,18 @@ fn paint_messages(
 
     let mut cursor_y = top + s(10) - scroll_top;
 
-    if st.has_more_messages {
-        let btn_w = s(176);
+    if st.has_more_messages || can_request_phone_history {
+        let (btn_label, btn_action, btn_w) = if st.has_more_messages {
+            ("↑ Muat pesan lebih lama", Some(UiAction::LoadOlder), s(188))
+        } else if st.loading_older_from_phone {
+            ("⏳ Meminta riwayat dari HP...", None, s(212))
+        } else {
+            (
+                "☁ Tarik riwayat lebih lama dari HP",
+                Some(UiAction::RequestOlderFromPhone),
+                s(228),
+            )
+        };
         let btn_rect = RECT {
             left: pane_x + (pane_w - btn_w) / 2,
             top: cursor_y,
@@ -2330,18 +2456,17 @@ fn paint_messages(
             draw_button(
                 cv,
                 btn_rect,
-                "Muat pesan lebih lama",
+                btn_label,
                 p.sidebar_bg,
-                p.accent,
+                if btn_action.is_some() { p.accent } else { p.text_muted },
                 TextStyle::Small,
                 s(8) as f32,
             );
-            let hit = clamp_rect_y(btn_rect, top, bottom);
-            if hit.bottom > hit.top {
-                layout.hits.push(HitRegion {
-                    rect: hit,
-                    action: UiAction::LoadOlder,
-                });
+            if let Some(action) = btn_action {
+                let hit = clamp_rect_y(btn_rect, top, bottom);
+                if hit.bottom > hit.top {
+                    layout.hits.push(HitRegion { rect: hit, action });
+                }
             }
         }
         cursor_y += older_btn_h;
@@ -4062,6 +4187,359 @@ fn paint_emoji_sticker_picker(
     cv.pop_clip();
 }
 
+fn paint_storage_panel(
+    cv: &mut FrameCanvas<'_>,
+    st: &PaintState<'_>,
+    layout: &mut FrameLayout,
+    rect: RECT,
+) {
+    let s = |v: i32| scale(v, st.dpi);
+    let p = st.palette;
+    cv.fill_rect(rect, p.sidebar_bg);
+
+    let hdr_h = s(40);
+    cv.fill_rect(
+        RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.top + hdr_h,
+        },
+        p.header_bg,
+    );
+    cv.hline(rect.left, rect.right, rect.top + hdr_h, p.border);
+    cv.draw_text(
+        "💾 Penyimpanan & Cache",
+        RECT {
+            left: rect.left + s(12),
+            top: rect.top,
+            right: rect.right - s(40),
+            bottom: rect.top + hdr_h,
+        },
+        TextStyle::Semibold,
+        p.text,
+        HAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+    let close_r = RECT {
+        left: rect.right - s(34),
+        top: rect.top + s(7),
+        right: rect.right - s(8),
+        bottom: rect.top + hdr_h - s(7),
+    };
+    draw_button(
+        cv,
+        close_r,
+        "×",
+        p.input_bg,
+        p.text_muted,
+        TextStyle::Bold,
+        s(5) as f32,
+    );
+    layout.hits.push(HitRegion {
+        rect: close_r,
+        action: UiAction::ClickCloseStorage,
+    });
+
+    let pad = s(12);
+    let mut y = rect.top + hdr_h + s(12);
+    let left = rect.left + pad;
+    let right = rect.right - pad;
+
+    let Some(stats) = st.storage_stats else {
+        cv.draw_text(
+            if st.storage_loading {
+                "Menghitung ukuran penyimpanan lokal..."
+            } else {
+                "Memuat data penyimpanan..."
+            },
+            RECT {
+                left,
+                top: y + s(8),
+                right,
+                bottom: y + s(38),
+            },
+            TextStyle::Small,
+            p.text_muted,
+            HAlign::Left,
+            VAlign::Top,
+            true,
+            false,
+        );
+        return;
+    };
+
+    // Total usage summary card + segmented bar
+    let total_card = RECT {
+        left,
+        top: y,
+        right,
+        bottom: y + s(72),
+    };
+    cv.rounded_card(total_card, p.input_bg, p.border, s(8) as f32);
+    cv.draw_text(
+        "Total Ruang Lokal WhatsLite",
+        RECT {
+            left: left + s(10),
+            top: y + s(8),
+            right: right - s(10),
+            bottom: y + s(24),
+        },
+        TextStyle::Small,
+        p.text_muted,
+        HAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+    cv.draw_text(
+        &format_bytes(stats.total_bytes),
+        RECT {
+            left: left + s(10),
+            top: y + s(24),
+            right: right - s(10),
+            bottom: y + s(48),
+        },
+        TextStyle::Title,
+        p.accent,
+        HAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+    let bar_r = RECT {
+        left: left + s(10),
+        top: y + s(54),
+        right: right - s(10),
+        bottom: y + s(62),
+    };
+    cv.rounded_card(bar_r, p.bg, p.border, s(4) as f32);
+    let total = stats.total_bytes.max(1);
+    let bar_w = (bar_r.right - bar_r.left).max(1) as f64;
+    let cache_bytes = stats
+        .media_bytes
+        .saturating_add(stats.avatar_bytes)
+        .saturating_add(stats.sticker_cache_bytes);
+    let cache_w = ((cache_bytes as f64 / total as f64) * bar_w).round() as i32;
+    if cache_w > 2 {
+        cv.rounded_card(
+            RECT {
+                left: bar_r.left,
+                top: bar_r.top,
+                right: (bar_r.left + cache_w).min(bar_r.right),
+                bottom: bar_r.bottom,
+            },
+            p.accent,
+            p.accent,
+            s(4) as f32,
+        );
+    }
+    y = total_card.bottom + s(10);
+
+    // Breakdown rows
+    let rows: [(&str, String, String, Option<CacheClearScope>); 5] = [
+        (
+            "Media, Foto & Thumbnail",
+            format_bytes(stats.media_bytes),
+            format!("{} file unduhan/cache", stats.media_files),
+            Some(CacheClearScope::Media),
+        ),
+        (
+            "Avatar Profil Kontak",
+            format_bytes(stats.avatar_bytes),
+            format!("{} foto profil", stats.avatar_files),
+            Some(CacheClearScope::Avatars),
+        ),
+        (
+            "Cache Stiker Chat",
+            format_bytes(stats.sticker_cache_bytes),
+            format!("{} stiker tersimpan", stats.sticker_cache_files),
+            None,
+        ),
+        (
+            "Stiker Favorit ★ (Dilindungi)",
+            format_bytes(stats.fav_sticker_bytes),
+            format!("{} stiker favorit", stats.fav_sticker_files),
+            None,
+        ),
+        (
+            "Database Chat & Sesi (Dilindungi)",
+            format_bytes(stats.db_bytes),
+            "Arsip teks & sesi login".into(),
+            None,
+        ),
+    ];
+
+    for (title, size_txt, sub_txt, clear_scope) in rows {
+        let row_h = if clear_scope.is_some() { s(54) } else { s(42) };
+        let card = RECT {
+            left,
+            top: y,
+            right,
+            bottom: y + row_h,
+        };
+        if card.bottom > rect.bottom - s(108) {
+            break;
+        }
+        cv.rounded_card(card, p.input_bg, p.border, s(6) as f32);
+        cv.draw_text(
+            title,
+            RECT {
+                left: card.left + s(10),
+                top: card.top + s(5),
+                right: card.right - s(72),
+                bottom: card.top + s(22),
+            },
+            TextStyle::Semibold,
+            p.text,
+            HAlign::Left,
+            VAlign::Center,
+            false,
+            true,
+        );
+        cv.draw_text(
+            &size_txt,
+            RECT {
+                left: card.right - s(70),
+                top: card.top + s(5),
+                right: card.right - s(10),
+                bottom: card.top + s(22),
+            },
+            TextStyle::Semibold,
+            if clear_scope.is_some() { p.accent } else { p.text_muted },
+            HAlign::Right,
+            VAlign::Center,
+            false,
+            true,
+        );
+        cv.draw_text(
+            &sub_txt,
+            RECT {
+                left: card.left + s(10),
+                top: card.top + s(21),
+                right: card.right - s(104),
+                bottom: card.top + s(37),
+            },
+            TextStyle::Small,
+            p.text_muted,
+            HAlign::Left,
+            VAlign::Center,
+            false,
+            true,
+        );
+        if let Some(scope) = clear_scope {
+            let btn_r = RECT {
+                left: card.right - s(92),
+                top: card.bottom - s(24),
+                right: card.right - s(8),
+                bottom: card.bottom - s(5),
+            };
+            draw_button(
+                cv,
+                btn_r,
+                "Bersihkan",
+                p.bg,
+                p.danger,
+                TextStyle::Small,
+                s(5) as f32,
+            );
+            layout.hits.push(HitRegion {
+                rect: btn_r,
+                action: UiAction::ClickClearCache(scope),
+            });
+        }
+        y = card.bottom + s(6);
+    }
+
+    // Primary clear-all + utility action buttons
+    y += s(4);
+    let clear_all_r = RECT {
+        left,
+        top: y,
+        right,
+        bottom: y + s(32),
+    };
+    if clear_all_r.bottom < rect.bottom - s(54) {
+        draw_button(
+            cv,
+            clear_all_r,
+            &format!("Bersihkan Semua Cache ({})", format_bytes(cache_bytes)),
+            p.accent,
+            p.accent_text,
+            TextStyle::Semibold,
+            s(6) as f32,
+        );
+        layout.hits.push(HitRegion {
+            rect: clear_all_r,
+            action: UiAction::ClickClearCache(CacheClearScope::AllCache),
+        });
+        y = clear_all_r.bottom + s(8);
+    }
+
+    let half_w = ((right - left) - s(8)) / 2;
+    let refresh_r = RECT {
+        left,
+        top: y,
+        right: left + half_w,
+        bottom: y + s(28),
+    };
+    let folder_r = RECT {
+        left: refresh_r.right + s(8),
+        top: y,
+        right,
+        bottom: y + s(28),
+    };
+    if folder_r.bottom < rect.bottom - s(24) {
+        draw_button(
+            cv,
+            refresh_r,
+            "Segarkan",
+            p.input_bg,
+            p.text,
+            TextStyle::Small,
+            s(6) as f32,
+        );
+        draw_button(
+            cv,
+            folder_r,
+            "Buka Folder",
+            p.input_bg,
+            p.text,
+            TextStyle::Small,
+            s(6) as f32,
+        );
+        layout.hits.push(HitRegion {
+            rect: refresh_r,
+            action: UiAction::ClickRefreshStorage,
+        });
+        layout.hits.push(HitRegion {
+            rect: folder_r,
+            action: UiAction::ClickOpenDataFolder,
+        });
+        y = folder_r.bottom + s(8);
+    }
+
+    if y + s(24) <= rect.bottom {
+        cv.draw_text(
+            "Riwayat teks, sesi login, & stiker favorit tidak dihapus.",
+            RECT {
+                left,
+                top: y,
+                right,
+                bottom: rect.bottom - s(4),
+            },
+            TextStyle::Small,
+            p.text_muted,
+            HAlign::Left,
+            VAlign::Top,
+            true,
+            false,
+        );
+    }
+}
+
 fn paint_info_panel(
     cv: &mut FrameCanvas<'_>,
     st: &PaintState<'_>,
@@ -4165,7 +4643,7 @@ fn paint_info_panel(
     } else {
         0
     };
-    let total_h = s(124) + desc_h + s(74) + s(84) + member_section_h + s(16);
+    let total_h = s(124) + desc_h + s(74) + s(118) + member_section_h + s(16);
     layout.max_info_scroll = (total_h - view_h).max(0);
     let scroll = st.info_scroll.clamp(0, layout.max_info_scroll);
 
@@ -4377,7 +4855,30 @@ fn paint_info_panel(
             });
         }
     }
-    y += act_h * 2 + act_gap + s(14);
+    y += act_h * 2 + act_gap + s(6);
+    let unread_r = RECT {
+        left: body.left + pad,
+        top: y,
+        right: body.right - pad,
+        bottom: y + act_h,
+    };
+    draw_button(
+        cv,
+        unread_r,
+        "📩 Tandai Belum Dibaca",
+        p.input_bg,
+        p.text,
+        TextStyle::Small,
+        s(6) as f32,
+    );
+    let unread_hit = clamp_rect_y(unread_r, body.top, body.bottom);
+    if unread_hit.bottom > unread_hit.top {
+        layout.hits.push(HitRegion {
+            rect: unread_hit,
+            action: UiAction::ClickInfoMarkUnread,
+        });
+    }
+    y += act_h + s(14);
 
     // Group Invite Link & Member list
     if is_group {

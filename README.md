@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.7.0-00A884?style=flat-square" alt="Version 0.7.0" />
+  <img src="https://img.shields.io/badge/Version-1.0.0-00A884?style=flat-square" alt="Version 1.0.0" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-1E2630?style=flat-square&logo=windows" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/Built%20with-Rust%20%2B%20Win32%20Direct2D-1E2630?style=flat-square&logo=rust" alt="Rust + Win32 Direct2D" />
   <img src="https://img.shields.io/badge/External%20DLLs-0-00A884?style=flat-square" alt="Zero External DLLs" />
@@ -12,7 +12,7 @@
 
 <p align="center">
   <strong>Klien WhatsApp desktop native untuk Windows yang super ringan — tanpa Electron, tanpa WebView2, tanpa telemetri.</strong><br />
-  Dirancang agar tetap responsif di laptop spesifikasi rendah (RAM 4 GB) dengan konsumsi memori ~14,2 MB aktif, <strong>Auto-Trim RAM saat di System Tray</strong> (~11,6 MB Working Set), dan 0% CPU saat idle.
+  Dirancang agar tetap responsif di laptop spesifikasi rendah (RAM 4 GB) dengan konsumsi memori ~13,6 MB aktif, <strong>mode latar belakang System Tray</strong> (~0,20–1,28 MB Working Set), dan 0% CPU saat idle.
 </p>
 
 <p align="center">
@@ -81,16 +81,34 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/screenshot-installer.png" alt="Installer GUI native Win32 WhatsLite Setup 0.7.0" width="460" />
+  <img src="docs/assets/screenshot-installer.png" alt="Installer GUI native Win32 WhatsLite Setup 1.0.0" width="460" />
   <br />
-  <sub><strong>Installer Native Win32 (5,12 MB)</strong> — per-user tanpa hak Administrator, terdaftar di Installed Apps &amp; dilengkapi uninstaller bersih.</sub>
+  <sub><strong>Installer Native Win32 (5,15 MB)</strong> — per-user tanpa hak Administrator, opsi autostart latar belakang (<code>--background</code>), penangan tautan <code>whatsapp://</code>, terdaftar di Installed Apps &amp; dilengkapi uninstaller bersih.</sub>
 </p>
 
 ---
 
 ## Fitur Utama
 
-### Baru di v0.7.0 (Notifikasi Suara Cerdas &amp; Sensor Cepat Screenshot)
+### Baru di v1.0.0 (Rilis Stabil — Latar Belakang Penuh, Kode 8 Digit, Riwayat HP, Cache &amp; HD)
+- **Mode Latar Belakang Penuh (`System Tray` + Single-Instance + Autostart `--background`):**
+  - **Tutup (`×`) Tetap Jalan di Latar Belakang:** Menutup jendela secara default menyembunyikan WhatsLite ke System Tray (otomatis melepas cache bitmap &amp; memangkas RAM hingga **~0,20–1,28 MB Working Set**), sambil tetap menerima pesan &amp; notifikasi suara/balon. Bisa diatur lewat `Setting → Tetap jalan di latar belakang saat ditutup (×)`; keluar penuh lewat klik kanan Tray → **Keluar Sepenuhnya** atau `Setting → Keluar dari WhatsLite`.
+  - **Mulai Otomatis di Latar Belakang (`--background`):** Toggle langsung di `Setting → Jalankan di latar belakang saat Windows menyala` (maupun saat instalasi) agar WhatsLite langsung aktif senyap di Tray saat Windows menyala.
+  - **Anti Aplikasi Ganda (*Single-Instance*) &amp; Tooltip Dinamis:** Klik shortcut lagi saat berjalan di Tray langsung memunculkan jendela yang aktif; tooltip ikon Tray menampilkan status koneksi dan jumlah pesan belum dibaca.
+- **Login Kode 8 Digit (*Pair with Phone Number*):**
+  - Selain scan QR, masukkan nomor HP (`0812...` otomatis dinormalisasi ke `62812...`) lalu klik **`Kode 8 Digit`** untuk menautkan tanpa kamera, lengkap dengan tombol **`Salin Kode`**, **`Kembali ke QR`**, dan proteksi agar rotasi QR 20 detik tidak menimpa kode yang sedang tampil.
+- **Tandai Belum Dibaca (*Mark as Unread*) &amp; Tarik Riwayat Lebih Lama dari HP:**
+  - Tandai chat belum dibaca / sudah dibaca dari klik kanan sidebar maupun panel **Info Chat/Grup** (sinkron dengan HP).
+  - Tombol **`↑ Muat pesan lebih lama`** untuk paginasi arsip SQLite lokal, dan saat mencapai ujung arsip lokal tampil tombol **`☁ Tarik riwayat lebih lama dari HP`** untuk meminta riwayat lama *on-demand* langsung dari HP (`fetch_message_history`).
+- **Lompat ke Pesan Asli (*Jump to Quoted Message*) Lintas Halaman:**
+  - Klik kotak kutipan balasan pada bubble (atau item di Galeri) langsung menggulir tepat ke pesan aslinya dengan sorotan aksen — bahkan bila pesan tersebut berada jauh di halaman arsip sebelumnya.
+- **Manajemen Penyimpanan &amp; Bersihkan Cache (`Setting → Penyimpanan &amp; Bersihkan Cache...`):**
+  - Panel drawer Direct2D yang merinci pemakaian disk (**Media/Foto/Thumbnail**, **Avatar Profil**, **Cache Stiker**, **Stiker Favorit**, dan **Database Chat &amp; Sesi**) dengan tombol 1-klik **Bersihkan Cache Media**, **Bersihkan Cache Avatar**, **Bersihkan Semua Cache** + `WAL checkpoint`, dan **Buka Folder** — tanpa menghapus riwayat teks, sesi login, maupun stiker favorit.
+- **Dukungan Link `wa.me` / `whatsapp://` &amp; Kirim Foto Kualitas Asli (`📄 HD Asli`):**
+  - Mendukung argumen CLI `whatslite <nomor | wa.me | whatsapp://>` serta penangan protokol per-user **`whatsapp://`** (terdaftar otomatis oleh installer &amp; dapat diatur di `Setting`) — klik link `wa.me/...` di dalam chat maupun browser langsung membuka percakapan di WhatsLite (dengan draf pesan terisi aman tanpa kirim otomatis).
+  - Toggle **`🖼 Standar` ↔ `📄 HD (Asli)`** pada bar pratinjau lampiran foto untuk mengirim foto tanpa kompresi JPEG sebagai dokumen asli.
+
+### Fitur v0.7.0 (Notifikasi Suara Cerdas &amp; Sensor Cepat Screenshot)
 - **Notifikasi Suara Cerdas + Klik Balon Buka Chat + Mode Privasi Notif (`Setting → Suara Notifikasi`):**
   - Pilih **Nada Lembut WhatsLite** *(chime dua nada 220 ms disintesis instan di memori, 0 KB aset eksternal &amp; 0 KB RAM saat diam)*, **Suara Bawaan Windows**, **File `.wav` Custom**, atau **Mati (Senyap)** lengkap dengan tombol **▶ Tes Suara Notifikasi**.
   - **Cerdas &amp; Anti-Spam:** Menghormati **Mute (`🔇`)**, *cooldown* anti-spam 2 detik, tidak berbunyi bila chat tersebut sedang aktif dibuka, dan **klik balon notifikasi Windows langsung memunculkan WhatsLite serta membuka chat pengirimnya**.
@@ -121,14 +139,14 @@
 
 ## Performa Terukur
 
-Diukur langsung pada rilis **WhatsLite v0.7.0** (`x86_64-pc-windows-gnu`, `opt-level = "z"`, LTO, stripped):
+Diukur langsung pada rilis **WhatsLite v1.0.0** (`x86_64-pc-windows-gnu`, `opt-level = "z"`, LTO, stripped):
 
-| Metrik | WhatsLite v0.7.0 | Klien Berbasis Electron / WebView (Umum) |
+| Metrik | WhatsLite v1.0.0 | Klien Berbasis Electron / WebView (Umum) |
 | :--- | :--- | :--- |
-| **Ukuran Installer** | **5,12 MB** (`WhatsLite-Setup-0.7.0.exe`) | ~80 – 150 MB |
-| **Ukuran Binary `.exe`** | **10,41 MB** (tunggal, portabel) | ~200 – 450 MB terpasang |
-| **Konsumsi RAM Aktif (Commit / Working Set)** | **~13,7 MB** Commit · **Auto-Trim otomatis** pasca-sync, saat diam, minimize &amp; Tray | ~300 – 700+ MB |
-| **Working Set saat Minimize / System Tray** | **~0,3 – 2,2 MB** *(lepas seluruh cache bitmap + `PRAGMA shrink_memory` + `HeapCompact`)* | ~150 – 400+ MB |
+| **Ukuran Installer** | **5,15 MB** (`WhatsLite-Setup-1.0.0.exe`) | ~80 – 150 MB |
+| **Ukuran Binary `.exe`** | **10,49 MB** (tunggal, portabel) | ~200 – 450 MB terpasang |
+| **Konsumsi RAM Aktif (Commit / Working Set)** | **~13,6 MB** Commit · **Auto-Trim otomatis** pasca-sync, saat diam, minimize &amp; Tray | ~300 – 700+ MB |
+| **Working Set di Latar Belakang (`--background` / Tray)** | **~0,20 – 1,28 MB** *(lepas seluruh cache bitmap + `PRAGMA shrink_memory` + `HeapCompact`)* | ~150 – 400+ MB |
 | **Konsumsi CPU saat Idle** | **0%** (event-driven `GetMessageW`, thread audio 0 saat berhenti) | 1 – 5% |
 | **Dependensi DLL Eksternal** | **0** (hanya DLL bawaan Windows, termasuk `winmm.dll`) | Bundel Chromium + Node.js |
 | **Cache Bitmap &amp; DB Aktif** | Maks. **5** thumbnail + **20** avatar (`36×36`, ~103 KB) + **1** wallpaper (`960×600`) + SQLite **512 KB** | Tidak dibatasi / browser heap |
@@ -138,19 +156,21 @@ Diukur langsung pada rilis **WhatsLite v0.7.0** (`x86_64-pc-windows-gnu`, `opt-l
 ## Instalasi
 
 ### 1. Menggunakan Installer Windows (Disarankan)
-1. Unduh `WhatsLite-Setup-0.7.0.exe` dari halaman **Releases**.
-2. Jalankan installer — **tidak memerlukan hak Administrator (tanpa UAC)**, terpasang rapi di `%LOCALAPPDATA%\Programs\WhatsLite`.
-3. Pilih opsi shortcut Start Menu, Desktop, atau autostart saat Windows menyala, lalu klik **Pasang**.
+1. Unduh `WhatsLite-Setup-1.0.0.exe` dari halaman **Releases**.
+2. Jalankan installer — **tidak memerlukan hak Administrator (tanpa UAC)**, terpasang rapi di `%LOCALAPPDATA%\Programs\WhatsLite`, serta otomatis mendaftarkan tautan `whatsapp://`.
+3. Pilih opsi shortcut Start Menu, Desktop, atau **Jalankan di latar belakang (Tray) saat Windows menyala**, lalu klik **Pasang**.
 
 Untuk instalasi otomatis (*silent*):
 ```powershell
-.\WhatsLite-Setup-0.7.0.exe --silent
+.\WhatsLite-Setup-1.0.0.exe --silent
 ```
 Opsi CLI tambahan: `--dir <folder>`, `--no-shortcuts`, `--no-launch`, `--no-register`.
 
-### 2. Mode Portabel / Mode Demo Offline
-Jalankan langsung `whatslite.exe`, atau coba seluruh antarmuka (pemutar voice note Opus, stiker favorit, polling, lokasi, vCard, avatar melingkar, Lightbox, picker emoji, dan panel Info Grup) tanpa menautkan akun WhatsApp:
+### 2. Mode Portabel, Latar Belakang, Tautan &amp; Demo Offline
+Jalankan langsung `whatslite.exe`, mulai diam-diam di System Tray, buka chat dari tautan `wa.me` / nomor HP, atau coba seluruh antarmuka secara offline:
 ```powershell
+.\whatslite.exe --background
+.\whatslite.exe "https://wa.me/6281234567890?text=Halo"
 .\whatslite.exe --demo
 ```
 
@@ -178,7 +198,8 @@ Buka **Settings → Installed Apps → WhatsLite → Uninstall** (atau jalankan 
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Perbesar / perkecil / reset ukuran teks percakapan (`80%–150%`) |
 | `Alt+↑` / `Alt+↓` | Pindah ke percakapan sebelumnya / berikutnya |
 | `Ctrl+M` | Sembunyikan jendela ke System Tray &amp; trim RAM otomatis |
-| `Esc` | Tutup Lightbox, modal Forward, picker Emoji/Stiker, `@mention`, Info, Galeri, pencarian, atau edit/balas |
+| `Esc` | Tutup Lightbox, Sensor Foto, modal Forward, picker Emoji/Stiker, `@mention`, Penyimpanan, Info, Galeri, pencarian, atau edit/balas |
+| `Klik` pada kotak kutipan balasan | Lompat langsung ke pesan asli (termasuk yang berada di halaman arsip sebelumnya) |
 | `Klik` pada nama chat/grup di header | Buka/tutup panel **Info Chat / Grup** &amp; pengaturan **Timer Pesan Sementara** |
 | `Klik` pada foto di bubble / Galeri | Buka pratinjau penuh **Lightbox** di dalam aplikasi |
 | `Klik Ganda` pada pesan | Balas cepat pesan tersebut |
@@ -194,14 +215,14 @@ Buka **Settings → Installed Apps → WhatsLite → Uninstall** (atau jalankan 
 
 ### Menjalankan Tes &amp; Build Aplikasi
 ```powershell
-# Jalankan seluruh unit test (30 test offline)
+# Jalankan seluruh unit test (32 test offline)
 cargo test
 
 # Build executable rilis teroptimasi -> target\release\whatslite.exe
 cargo build --release
 ```
 
-### Membangun Installer (`dist\WhatsLite-Setup-0.7.0.exe`)
+### Membangun Installer (`dist\WhatsLite-Setup-1.0.0.exe`)
 Satu perintah berikut membangun `whatslite.exe`, `whatslite-uninstall.exe`, mengompres payload dengan DEFLATE, lalu menyusun installer native Win32:
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\build-installer.ps1

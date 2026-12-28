@@ -255,6 +255,8 @@ pub struct AppearanceConfig {
     pub notif_wav_path: Option<PathBuf>,
     /// When true, Windows notifications hide message body text ("Pesan baru dari <Nama>").
     pub hide_notif_preview: bool,
+    /// When true (default), clicking window Close (`×`) hides WhatsLite to System Tray instead of exiting.
+    pub close_to_tray: bool,
 }
 
 impl Default for AppearanceConfig {
@@ -269,8 +271,32 @@ impl Default for AppearanceConfig {
             notif_sound: NotifSoundKind::SoftChime,
             notif_wav_path: None,
             hide_notif_preview: false,
+            close_to_tray: true,
         }
     }
+}
+
+/// Disk footprint breakdown for the Storage & Cache Manager (`Setting -> Penyimpanan`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorageStats {
+    pub media_bytes: u64,
+    pub media_files: u32,
+    pub avatar_bytes: u64,
+    pub avatar_files: u32,
+    pub sticker_cache_bytes: u64,
+    pub sticker_cache_files: u32,
+    pub fav_sticker_bytes: u64,
+    pub fav_sticker_files: u32,
+    pub db_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Which local cache tier to clear without touching text history or saved favorite stickers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheClearScope {
+    Media,
+    Avatars,
+    AllCache,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -425,6 +451,15 @@ pub enum BackendCmd {
         before_ts: Option<i64>,
         limit: usize,
     },
+    /// Loads local messages backwards up to `target_msg_id` so Jump-to-Quoted works across pages.
+    LoadMessagesAround {
+        chat_jid: String,
+        target_msg_id: String,
+    },
+    /// Requests older message history on-demand from the linked primary phone (PDO).
+    RequestOlderHistory {
+        chat_jid: String,
+    },
     SearchMessages {
         query: String,
     },
@@ -438,6 +473,8 @@ pub enum BackendCmd {
         chat_jid: String,
         path: PathBuf,
         caption: String,
+        /// When true, sends images as uncompressed original-quality Document (`HD / Asli`).
+        as_document: bool,
     },
     SendReaction {
         chat_jid: String,
@@ -550,13 +587,20 @@ pub enum BackendCmd {
     StartChatByPhone {
         phone: String,
     },
+    OpenDeepLink {
+        phone: String,
+        prefill_text: Option<String>,
+    },
     OpenSelfChat,
     SaveAppearance(AppearanceConfig),
+    InspectStorage,
+    ClearCache(CacheClearScope),
     TrimMemory,
     ReconnectIfNeeded,
     PairWithPhone {
         phone: String,
     },
+    CancelPairCode,
     Relink {
         reset_session: bool,
     },
@@ -651,8 +695,20 @@ pub enum UiEvent {
         path: PathBuf,
     },
     AppearanceLoaded(AppearanceConfig),
+    StorageStatsLoaded(StorageStats),
+    HistorySynced {
+        chat_jid: Option<String>,
+        added_messages: usize,
+    },
+    QuoteNotFoundInArchive {
+        target_msg_id: String,
+    },
     TrimMemoryHint,
     OpenChatRequested(String),
+    OpenChatWithDraft {
+        chat_jid: String,
+        prefill_text: Option<String>,
+    },
     StatusNotice(String),
     Error(String),
 }
@@ -802,8 +858,9 @@ pub fn format_date_divider(ts: i64) -> String {
     format!("{day} {month_name} {year}")
 }
 
-/// Normalizes a human-entered phone number (e.g. `0812-3456-7890` or `+62 812...`) into a WhatsApp JID.
-pub fn normalize_phone_to_jid(raw: &str) -> Option<String> {
+/// Normalizes a human-entered phone number (e.g. `0812-3456-7890` or `+62 812...`) into pure
+/// international digits without `+` (e.g. `6281234567890`), suitable for both JIDs and 8-digit pairing.
+pub fn normalize_phone_digits(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -816,7 +873,12 @@ pub fn normalize_phone_to_jid(raw: &str) -> Option<String> {
     if digits.len() < 8 || digits.len() > 16 {
         return None;
     }
-    Some(format!("{digits}@s.whatsapp.net"))
+    Some(digits)
+}
+
+/// Normalizes a human-entered phone number (e.g. `0812-3456-7890` or `+62 812...`) into a WhatsApp JID.
+pub fn normalize_phone_to_jid(raw: &str) -> Option<String> {
+    normalize_phone_digits(raw).map(|digits| format!("{digits}@s.whatsapp.net"))
 }
 
 /// Formats a byte size human-readably (`12 KB`, `3.4 MB`).

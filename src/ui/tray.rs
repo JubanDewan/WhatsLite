@@ -1,25 +1,100 @@
 //! Native Windows application icons (Taskbar 32x32, Titlebar/Tray 16x16) and System Tray notifications.
 
-use windows_sys::Win32::Foundation::HWND;
+use std::path::Path;
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
     DeleteObject,
 };
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, DestroyIcon, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
-    WM_APP,
+    AllowSetForegroundWindow, CreateIconIndirect, DestroyIcon, FindWindowW, HICON, ICONINFO,
+    IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SendMessageW, WM_APP, WM_COPYDATA,
 };
 
 pub const WM_TRAY_CALLBACK: u32 = WM_APP + 2;
+/// Dedicated message sent by the installer/uninstaller to exit WhatsLite even when close-to-tray is active.
+pub const WM_APP_FORCE_QUIT: u32 = WM_APP + 40;
+/// `COPYDATASTRUCT.dwData` tag used by a secondary instance to restore/open a deep link in the running instance.
+pub const COPYDATA_OPEN_TARGET: usize = 0x574C_4F50;
 /// Shell notification sent via `WM_TRAY_CALLBACK` when the user clicks a tray balloon popup.
 pub const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 const TRAY_UID: u32 = 1;
 const RESOURCE_ICON_ID: usize = 1;
+const ASFW_ANY: u32 = 0xFFFF_FFFF;
+
+/// Holds the per-data-dir Windows named mutex while WhatsLite is running.
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: handle returned by CreateMutexW.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Ensures only one WhatsLite instance uses `data_dir`. If one is already running (even hidden in
+/// the System Tray), activates it, forwards any `open_target` (`whatsapp://` / `wa.me` / phone),
+/// and returns `None` so the caller can exit immediately.
+pub fn acquire_single_instance_or_activate(
+    data_dir: &Path,
+    open_target: Option<&str>,
+) -> Option<SingleInstanceGuard> {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in data_dir.to_string_lossy().to_ascii_lowercase().bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let name: Vec<u16> = format!("Local\\WhatsLite_Instance_{hash:016x}\0")
+        .encode_utf16()
+        .collect();
+    // SAFETY: NUL-terminated UTF-16 mutex name.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Some(SingleInstanceGuard(std::ptr::null_mut()));
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(handle) };
+        let class: Vec<u16> = "WhatsLiteMainWindow\0".encode_utf16().collect();
+        let existing = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+        if !existing.is_null() {
+            let payload = open_target.unwrap_or("").as_bytes();
+            let cds = COPYDATASTRUCT {
+                dwData: COPYDATA_OPEN_TARGET,
+                cbData: payload.len() as u32,
+                lpData: if payload.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    payload.as_ptr() as *mut core::ffi::c_void
+                },
+            };
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                SendMessageW(
+                    existing,
+                    WM_COPYDATA,
+                    0,
+                    (&cds as *const COPYDATASTRUCT) as LPARAM,
+                );
+            }
+        }
+        return None;
+    }
+    Some(SingleInstanceGuard(handle))
+}
 
 /// Loads the crisp embedded multi-resolution icon from `whatslite.exe` resources at `size` px,
 /// falling back to a procedural anti-aliased icon if running outside the linked binary.
@@ -95,6 +170,21 @@ impl TrayIcon {
         data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
         write_wide_slice(&mut data.szInfoTitle, title);
         write_wide_slice(&mut data.szInfo, body);
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
+
+    pub fn set_tooltip(&self, tip: &str) {
+        if !self.added {
+            return;
+        }
+        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = self.hwnd;
+        data.uID = TRAY_UID;
+        data.uFlags = NIF_TIP;
+        write_wide_slice(&mut data.szTip, tip);
         unsafe {
             Shell_NotifyIconW(NIM_MODIFY, &data);
         }

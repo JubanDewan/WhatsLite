@@ -26,10 +26,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const APP_NAME: &str = "WhatsLite";
-pub const APP_VERSION: &str = "0.7.0";
+pub const APP_VERSION: &str = "1.0.0";
 pub const UNINSTALL_REG_KEY: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\WhatsLite";
 pub const RUN_REG_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+pub const WHATSAPP_PROTO_KEY: &str = "Software\\Classes\\whatsapp";
+/// Matches `WM_APP_FORCE_QUIT` (`WM_APP + 40`) in `whatslite` so close-to-tray builds exit cleanly.
+const WM_APP_FORCE_QUIT: u32 = 0x8000 + 40;
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -72,7 +75,8 @@ pub fn desktop_shortcut() -> Option<PathBuf> {
         .map(|home| Path::new(&home).join("Desktop").join("WhatsLite.lnk"))
 }
 
-/// Closes any running WhatsLite window cleanly so `whatslite.exe` can be replaced or removed.
+/// Closes any running WhatsLite window cleanly (including background tray builds)
+/// so `whatslite.exe` can be replaced or removed.
 pub fn close_running_whatslite() {
     let class = to_wide("WhatsLiteMainWindow");
     for _ in 0..15 {
@@ -81,6 +85,7 @@ pub fn close_running_whatslite() {
             return;
         }
         unsafe {
+            PostMessageW(hwnd, WM_APP_FORCE_QUIT, 0, 0);
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -189,7 +194,7 @@ pub fn set_autostart(app_exe: &Path, enabled: bool) {
         return;
     }
     if enabled {
-        let cmd = format!("\"{}\"", app_exe.to_string_lossy());
+        let cmd = format!("\"{}\" --background", app_exe.to_string_lossy());
         set_reg_sz(hkey, APP_NAME, &cmd);
     } else {
         let name = to_wide(APP_NAME);
@@ -199,6 +204,67 @@ pub fn set_autostart(app_exe: &Path, enabled: bool) {
     }
     unsafe {
         RegCloseKey(hkey);
+    }
+}
+
+/// Registers the per-user `whatsapp://` URI protocol handler so `whatsapp://` links open WhatsLite (no UAC).
+pub fn register_whatsapp_protocol(app_exe: &Path) {
+    let exe_str = app_exe.to_string_lossy();
+    let pairs = [
+        (WHATSAPP_PROTO_KEY, "", "URL:WhatsApp Protocol (WhatsLite)".to_owned()),
+        (WHATSAPP_PROTO_KEY, "URL Protocol", String::new()),
+        (
+            "Software\\Classes\\whatsapp\\DefaultIcon",
+            "",
+            format!("\"{exe_str}\",0"),
+        ),
+        (
+            "Software\\Classes\\whatsapp\\shell\\open\\command",
+            "",
+            format!("\"{exe_str}\" \"%1\""),
+        ),
+    ];
+    for (subkey, name, val) in pairs {
+        let sk = to_wide(subkey);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sk.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        if status == 0 {
+            if name.is_empty() {
+                let v = to_wide(&val);
+                unsafe {
+                    RegSetValueExW(
+                        hkey,
+                        std::ptr::null(),
+                        0,
+                        REG_SZ,
+                        v.as_ptr().cast::<u8>(),
+                        (v.len() * 2) as u32,
+                    );
+                }
+            } else {
+                set_reg_sz(hkey, name, &val);
+            }
+            unsafe { RegCloseKey(hkey) };
+        }
+    }
+}
+
+pub fn delete_whatsapp_protocol() {
+    let subkey = to_wide(WHATSAPP_PROTO_KEY);
+    unsafe {
+        RegDeleteTreeW(HKEY_CURRENT_USER, subkey.as_ptr());
     }
 }
 

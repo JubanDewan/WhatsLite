@@ -34,7 +34,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use common::{
     APP_NAME, APP_VERSION, apply_dark_titlebar, close_running_whatslite, create_shortcut,
     default_install_dir, desktop_shortcut, load_embedded_icon, register_uninstall_entry,
-    set_autostart, start_menu_shortcut, system_uses_dark_mode, to_wide,
+    register_whatsapp_protocol, set_autostart, start_menu_shortcut, system_uses_dark_mode, to_wide,
 };
 
 #[cfg(feature = "embed-payload")]
@@ -95,6 +95,7 @@ fn perform_install(opts: &InstallOptions) -> Result<PathBuf, String> {
         let size_kb = ((app_bytes + uninst_bytes) / 1024).max(1) as u32;
         register_uninstall_entry(&opts.install_dir, &app_exe, &uninst_exe, size_kb)?;
         set_autostart(&app_exe, opts.autostart);
+        register_whatsapp_protocol(&app_exe);
     }
 
     if opts.launch_after {
@@ -426,7 +427,7 @@ unsafe extern "system" fn wnd_proc(
             make_ctrl(
                 hwnd,
                 "BUTTON",
-                "Jalankan otomatis saat Windows menyala",
+                "Jalankan di latar belakang (Tray) saat Windows menyala",
                 BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
                 s(24, dpi),
                 s(158, dpi),

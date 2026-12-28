@@ -14,6 +14,11 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GetProcessHeap, GlobalAlloc, GlobalLock, GlobalUnlock, HeapCompact,
 };
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW, GetOpenFileNameW, GetSaveFileNameW,
@@ -600,6 +605,183 @@ pub fn format_drop_confirm(chat_name: &str, files: &[PathBuf]) -> String {
         out.push_str(&format!("• {name}{size}\n"));
     }
     out
+}
+
+const RUN_REG_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const WHATSAPP_PROTO_KEY: &str = "Software\\Classes\\whatsapp";
+
+/// Returns true if WhatsLite is configured in `HKCU\...\Run` to launch at Windows sign-in.
+pub fn is_autostart_enabled() -> bool {
+    read_hkcu_sz(RUN_REG_KEY, "WhatsLite")
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Enables or disables automatic background startup (`--background`) at Windows sign-in (per-user, no UAC).
+pub fn set_autostart_background(enabled: bool) -> Result<(), String> {
+    let subkey = to_wide(RUN_REG_KEY);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_WRITE,
+            &mut hkey,
+        )
+    };
+    if status != 0 {
+        return Err(format!("Gagal membuka registry Run (kode {status})"));
+    }
+    let res = if enabled {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let cmd = format!("\"{}\" --background", exe.to_string_lossy());
+        write_reg_sz(hkey, "WhatsLite", &cmd)
+    } else {
+        let name = to_wide("WhatsLite");
+        let del = unsafe { RegDeleteValueW(hkey, name.as_ptr()) };
+        if del == 0 || del == 2 {
+            Ok(())
+        } else {
+            Err(format!("Gagal menghapus nilai autostart (kode {del})"))
+        }
+    };
+    unsafe { RegCloseKey(hkey) };
+    res
+}
+
+/// Returns true if the per-user `whatsapp://` URI handler points to WhatsLite.
+pub fn is_whatsapp_protocol_registered() -> bool {
+    read_hkcu_sz("Software\\Classes\\whatsapp\\shell\\open\\command", "")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("whatslite"))
+}
+
+/// Registers or unregisters the per-user `whatsapp://` URI handler in `HKCU\Software\Classes\whatsapp` (no UAC).
+pub fn set_whatsapp_protocol_registered(enabled: bool) -> Result<(), String> {
+    if !enabled {
+        let subkey = to_wide(WHATSAPP_PROTO_KEY);
+        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, subkey.as_ptr()) };
+        if status == 0 || status == 2 {
+            return Ok(());
+        }
+        return Err(format!("Gagal menghapus registrasi whatsapp:// (kode {status})"));
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe_str = exe.to_string_lossy();
+    write_hkcu_key_sz(WHATSAPP_PROTO_KEY, "", "URL:WhatsApp Protocol (WhatsLite)")?;
+    write_hkcu_key_sz(WHATSAPP_PROTO_KEY, "URL Protocol", "")?;
+    write_hkcu_key_sz(
+        "Software\\Classes\\whatsapp\\DefaultIcon",
+        "",
+        &format!("\"{exe_str}\",0"),
+    )?;
+    write_hkcu_key_sz(
+        "Software\\Classes\\whatsapp\\shell\\open\\command",
+        "",
+        &format!("\"{exe_str}\" \"%1\""),
+    )?;
+    Ok(())
+}
+
+/// Opens a local folder directly in Windows File Explorer.
+pub fn open_folder_in_explorer(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+}
+
+fn read_hkcu_sz(subkey: &str, value_name: &str) -> Option<String> {
+    let sk = to_wide(subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sk.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
+        return None;
+    }
+    let vn = to_wide(value_name);
+    let vn_ptr = if value_name.is_empty() {
+        std::ptr::null()
+    } else {
+        vn.as_ptr()
+    };
+    let mut reg_type: u32 = 0;
+    let mut size: u32 = 0;
+    let q1 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            vn_ptr,
+            std::ptr::null_mut(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if q1 != 0 || reg_type != REG_SZ || size < 2 {
+        unsafe { RegCloseKey(hkey) };
+        return None;
+    }
+    let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+    let q2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            vn_ptr,
+            std::ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr().cast::<u8>(),
+            &mut size,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    if q2 != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+fn write_hkcu_key_sz(subkey: &str, name: &str, value: &str) -> Result<(), String> {
+    let sk = to_wide(subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            sk.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Err(format!("RegCreateKeyExW gagal (kode {status})"));
+    }
+    let res = write_reg_sz(hkey, name, value);
+    unsafe { RegCloseKey(hkey) };
+    res
+}
+
+fn write_reg_sz(hkey: HKEY, name: &str, value: &str) -> Result<(), String> {
+    let n = to_wide(name);
+    let n_ptr = if name.is_empty() {
+        std::ptr::null()
+    } else {
+        n.as_ptr()
+    };
+    let v = to_wide(value);
+    let status = unsafe {
+        RegSetValueExW(
+            hkey,
+            n_ptr,
+            0,
+            REG_SZ,
+            v.as_ptr().cast::<u8>(),
+            (v.len() * 2) as u32,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(format!("RegSetValueExW gagal (kode {status})"))
+    }
 }
 
 #[cfg(test)]
